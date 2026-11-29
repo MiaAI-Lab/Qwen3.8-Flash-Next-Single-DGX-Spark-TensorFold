@@ -1,7 +1,7 @@
 # Changelog
 
 Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:v1.2.7-93a2e93`, built by
-`scripts/prepare.sh` from TensorFold v1.2.7 (`93a2e93e`) plus `patches/` (0001 to 0004).
+`scripts/prepare.sh` from TensorFold v1.2.7 (`93a2e93e`) plus `patches/` (0001 to 0009).
 
 ## Unreleased
 
@@ -13,6 +13,16 @@ revision (`14642741`, no longer on Hugging Face) and, on the re-uploaded `main` 
 engine anyway. `start.sh` now stops at once with a message. `scripts/config.sh` and `scripts/prepare.sh` are unchanged,
 so running `scripts/prepare.sh` directly with `CHECKPOINT=int4` still downloads. Test: `tools/test_int4_refused.py` (offline).
 
+**2026-11-29: patches 0006 to 0009: faster decode and prefill, same bits by default.**
+Four kernel patches on v1.2.7, each behind a switch exported in `scripts/config.sh`: `0006` fuses the hyper-connection
+up-projection and mix and writes the shared expert's down in place (`TF_FLASHNEXT_HC_UPMIX`), `0007` a two-stage exact
+verify `lm_head` (`TF_FLASHNEXT_HEAD_TWOSTAGE`), `0009` raw-fp8 prompt attention (`TF_FLASHNEXT_ATTN_RAW`); `0008` is an
+opt-in W4A4 MoE `gate_up` on `mxf4nvf4` (`TF_FLASHNEXT_PROMPT_FP4_TC=1`, default off, changes numbers). Measured on the
+production container against the 0001-0005 image (`start.sh` defaults, `--reps 1`): decode +3 to +7% (prose 52.4 to 55.8
+tok/s on one stream, 212.9 to 223.0 on five), prefill +5 to +6% (about 16k tokens 1,984 to 2,106 tok/s); with
+`FP4_TC=1` prefill +12 to +14% (2,268 tok/s). `tools/exact.py` (also `--pad 3000`) hashes are identical to the 0001-0005
+image by default; `toolcheck.py` 3/3. Method, per-patch table and the full before/after:
+[`docs/expert-panel-plan.md`](docs/expert-panel-plan.md).
 **2026-11-18: `scripts/harden.sh` (new) cuts the NGC base's unused ballast into its own image tag, opt-in.**
 [issue #77](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/issues/77) by
 [MimiTechAi](https://github.com/MimiTechAi) reported 28 CRITICAL and 628 HIGH from a scan of the image and brought a

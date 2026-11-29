@@ -39,7 +39,7 @@ is unchanged.
 ## Performance
 
 > **The sparkDash tables below are the v1.1.4 build's** (TensorFold v1.1.4 with its patches `0001` to `0017`, 2026-10-27). The recipe now builds
-> TensorFold v1.2.7 with patches `0001` to `0005` ([What the patches are](#what-the-patches-are); the A/B below ran on `0001` to `0004`); sparkDash has not been
+> TensorFold v1.2.7 with patches `0001` to `0009` ([What the patches are](#what-the-patches-are); the A/B below ran on `0001` to `0004`); sparkDash has not been
 > re-run on it. What has been
 > measured is an A/B of the two builds with `tools/bench_streams.py` on the same Spark (2026-11-12, defaults, greedy, 256 tokens, median of 3,
 > every stream the same prompt; v1.2.7 here with its default 1,536-row passes):
@@ -447,6 +447,10 @@ Every setting lives in [`scripts/config.sh`](scripts/config.sh). Override it fro
 | `TF_FLASHNEXT_DRAFT_HEAD` | `affine4` | the MTP draft head's rows in 4 bits (a fourth of the bytes a chained draft reads); v1.2.7's default is `bf16`. Drafts are only proposals, so replies do not change |
 | `TF_FLASHNEXT_PROMPT_EXPERT_TILE` | `2` | NVFP4 prompt experts on shared-memory K32 tiles, gate/up and down (`1` gate/up only, `0` off): upstream's opt-in adaptation of the v1.1.4 build's patch 0004/0014 tile |
 | `TF_FLASHNEXT_PROMPT_MX128` | `1024` | prompt passes put MXFP8 projections this many columns wide or more on patch 0004's tile (+7-9% prefill; prompt rows within the exact kernels' rounding bound, not their bits). `0` keeps the exact kernels |
+| `TF_FLASHNEXT_HC_UPMIX` | `1` | patch 0006: the hyper-connection up-projection mixes its own rows in its epilogue. Same bits; `0` restores the old path |
+| `TF_FLASHNEXT_HEAD_TWOSTAGE` | `1` | patch 0007: the verify pass's `lm_head` in two exact stages. Same bits; `0` restores the old path |
+| `TF_FLASHNEXT_ATTN_RAW` | `1` | patch 0009: prompt attention stages raw fp8 KV codes (needs `KV_DTYPE=fp8`). Same bits; `0` restores the old path |
+| `TF_FLASHNEXT_PROMPT_FP4_TC` | `0` | patch 0008: `1` runs the prompt passes' routed MoE `gate_up` on block-scaled FP4 mma (about +12-15% prefill). Changes the numbers |
 | `TF_FLASHNEXT_WARM_AHEAD` | `1` | the next prompt chunk's n-gram rows are hinted to the page cache during the current one (upstream opt-in) |
 | `TF_FLASHNEXT_SAMPLED_HEADS` / `TF_FLASHNEXT_KEEP_LATE` / `TF_FLASHNEXT_SHARED_SIDE` / `TF_FLASHNEXT_GDN_LANES` | `1` | v1.2.7's defaults, listed so a `.env` can turn them off: sampled requests in the batched draft pass, pending DeltaNet rows instead of a replay, the shared expert on a side stream, a shared round's DeltaNet steps in one launch (the v1.1.4 build's patches 0007, 0012 and 0016) |
 | `TF_FLASHNEXT_HEAD_KV` | unset | `fp8` keeps the MTP head's own cache in fp8 under `KV_DTYPE=fp8`; unset, it stays bf16 while the stream fits its charge (patch 0003) |
@@ -516,6 +520,10 @@ Drafted replies are still checked: a drafted reply matches `"draft": false`.
 | `0003` | `--kv-cache fp8` for Flash Next (one rank, contiguous caches): five full 262,144-token windows fit where bf16 fits three. The fp8 attention reader keeps the next tile in registers, and the MTP head's own cache stays bf16 while the stream fits its charge (the v1.1.4 build's 0003 and 0005, rebased onto v1.2.7's paged and lane-batched attention) |
 | `0004` | prompt passes run the MXFP8 projections 1,024 columns or wider on a 128 x 128 tile (64 x 64 for calls of 128 rows or fewer) that folds the block scales into the weights: one fp32 sum over K, 1.4-1.65x the exact kernels, prefill +7-9%. Prompt rows leave the exact kernels' bits (within their rounding bound; a row's bytes never depend on its chunk, so replies stay exact across drafting and batching); `TF_FLASHNEXT_PROMPT_MX128=0` turns it off (the v1.1.4 build's 0006 and 0015) |
 | `0005` | video parts on the CUDA engine: Flash Next offers the template's `<\|video_pad\|>` groups to the server (the sampler and patchifier are TensorFold's `core/qwen_vl/video.zig`, the same the Triton host runs) and the shared media plan reads a group of video rows beside image rows. Nothing decodes a video until `VIDEO=1` puts `libtfvideo.so` on the loader's path (chai-md's [#90](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/pull/90), re-based onto v1.2.7 by MiaAI-Lab) |
+| `0006` | prompt passes: the hyper-connection up-projection mixes its own rows in its epilogue (`fn_hc_up_mix_k32`, so the `[M, 10240]` up rows never reach memory) and the MXFP8 shared expert's down writes its slot directly. Same bits; `TF_FLASHNEXT_HC_UPMIX=0` restores the old path |
+| `0007` | the verify pass's `lm_head` in two exact stages (a provable bound with an exact BF16 fallback) and one synchronize for a group's draws, 5.38 to 1.97 ms. Same bits; `TF_FLASHNEXT_HEAD_TWOSTAGE=0` restores the old path |
+| `0008` | opt-in W4A4: routed MoE `gate_up` of prompt passes on Blackwell's block-scaled FP4 mma (`sm_121a` `mxf4nvf4`), about +12-15% prefill. Changes the numbers (`tools/exact.py` hashes differ): `TF_FLASHNEXT_PROMPT_FP4_TC=1` turns it on, default `0` |
+| `0009` | prompt attention over the fp8 KV cache stages the raw codes and converts in registers (`fn_attn_fused_kv8_raw`, 4 CTAs an SM), about 25% faster attention. Same bits; `TF_FLASHNEXT_ATTN_RAW=0` restores the old path |
 
 The v1.1.4 build carried seventeen patches. v1.2.7 has most of the rest itself, and the recipe sets its switches for them in `scripts/config.sh`:
 
@@ -584,7 +592,7 @@ covers this repository's scripts only.
 - **Zig CUDA serving path and CUDA family registry:** Jürgen Schmied ([jschmied](https://github.com/jschmied)), in
   [TensorFold PR #443](https://github.com/ashhart/TensorFold/pull/443)
   (commit [`59e77e8`](https://github.com/ashhart/TensorFold/commit/59e77e8f4b875ce0e863a8c896fc8e424bc539ac)).
-- **The 4 patches in `patches/` (0001 to 0004):** written by MiaAI-Lab (Mia's AI Lab), MIT License. They modify
+- **The patches in `patches/` (0001 to 0004, 0006 to 0009):** written by MiaAI-Lab (Mia's AI Lab), MIT License. They modify
   TensorFold's own Flash Next CUDA engine (code by Ash Hart and the TensorFold contributors, under TensorFold's licenses). The list, with where each
   idea comes from, is in [`CREDITS.md`](CREDITS.md): the vision tower (0001, 0002), fp8 KV (0003; the format adapted from MiaAI-Lab's GLM recipe patch 0038)
   and the MXFP8 prompt tile (0004).
