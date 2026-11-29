@@ -1,10 +1,20 @@
 # Changelog
 
 Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:v1.2.7-93a2e93`, built by
-`scripts/prepare.sh` from TensorFold v1.2.7 (`93a2e93e`) plus `patches/` (0001 to 0009).
+`scripts/prepare.sh` from TensorFold v1.2.7 (`93a2e93e`) plus `patches/` (0001 to 0010).
 
 ## Unreleased
 
+**2026-11-29: patch 0010: opt-in tensor-core QSA indexer scores (`TF_FLASHNEXT_QSA_TC=1`, default off); four other ideas measured and dropped.**
+`fn_qsa_scores_tc` computes the indexer's relu(q . k) head sums with bf16 `mma` and fp32 accumulation, about 3x the SIMT
+kernel (3,072 rows at position 60k: 8.4 to 2.5 ms). End to end it is +2.8% prefill at 64k tokens (2,090/2,133 to
+2,164/2,192 tok/s) and +0.8% at 16k, decode untouched. It is not bit-exact (another add order, so near-ties at the
+top-512 cut can flip): `exact.py` (also `--pad 3000`) and `toolcheck.py` pass and the 64k needle and listing replies are
+identical, but 3 of 8 4k/16k greedy replies diverge from the exact path. Default off, so the default image keeps its
+hashes. Dropped with measurements (details in [`docs/expert-panel-plan.md`](docs/expert-panel-plan.md) section 7):
+`fn_qsa_select` with three radix passes (identical selections, 4 to 25% slower), the MTP head's attention on the fused
+path (no change within noise), the shared expert on the prompt MXFP8 tile (`TF_FLASHNEXT_PROMPT_SHARED_MX=1`, +0.1 to
++0.8%).
 **2026-11-30: `start.sh` refuses `CHECKPOINT=int4`.**
 [issue #98](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/issues/98) by
 [simo2409](https://github.com/simo2409): TensorFold 1.2.7's Flash Next CUDA engine has no INT4 path (the README says so),

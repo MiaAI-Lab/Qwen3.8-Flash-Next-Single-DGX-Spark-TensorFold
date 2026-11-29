@@ -154,6 +154,10 @@ export TF_FLASHNEXT_ATTN_RAW="${TF_FLASHNEXT_ATTN_RAW:-1}"
 # Opt-in W4A4 (patch 0008): =1 runs the prompt passes' routed MoE gate_up on Blackwell's block-scaled FP4 mma (sm_121a mxf4nvf4,
 # activations quantized to NVFP4): about 2,300-2,400 tok/s prefill (+12-15%). It changes the numbers (exact.py hashes differ); 0 keeps them.
 export TF_FLASHNEXT_PROMPT_FP4_TC="${TF_FLASHNEXT_PROMPT_FP4_TC:-0}"
+# Opt-in (patch 0010): =1 scores the QSA indexer of prompt passes on bf16 tensor cores (mma m16n8k16, fp32 accumulate): about 3x the
+# scores kernel, +2.8% prefill at 64k tokens (+0.8% at 16k). Same products, another add order, so a near-tie at the top-512 cut can
+# go the other way and replies can differ from the exact path (tools/exact.py self-consistency still holds); 0 keeps the exact bits.
+export TF_FLASHNEXT_QSA_TC="${TF_FLASHNEXT_QSA_TC:-0}"
 # The draft chain stops on the running product of its draft probabilities: keep draft j while p1*...*pj >= 0.4 (v1.2.7's default
 # TF_FLASHNEXT_CONFIDENCE, the rule patch 0017 restored). Beside other open streams v1.2.7 switches greedy chains to a 0.6 floor a
 # draft; TF_FLASHNEXT_SHARED_DRAFTS=0 keeps the product rule there too, as patch 0017 did up to 5 streams. Only draft rows change.

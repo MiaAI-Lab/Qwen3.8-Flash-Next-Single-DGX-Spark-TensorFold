@@ -153,3 +153,45 @@ Before = the previous production image (`821953de1021`, patches 0001–0005), st
 | `/health` | ok | ok (left running) | ok |
 
 Repo tests: 8 of the 10 `tools/test_*.py` pass. `test_astra_patches.py` (needs numpy and `TF_SRC`) and `test_copy_draft_rows.py` (needs an older `qwen4_exp` Python tree) cannot run here and do not touch `patches/` or `config.sh`.
+
+---
+
+## 7. Wave 6: the remaining plan items (2026-11-29, `opt-wave6` in the tf-src checkout)
+
+Baseline for every A/B below is the wave 4 binary (`tf-d1` = the production image's code) or `tf-e2` (wave 4 plus patch 0010 with the switch unset), served as the stock command in a second container, one benchmark at a time. Prefill numbers are `wave4/wl.py` tok/s, two to three seeds per cell. The bar: a measured end-to-end gain under 2% on the target workload, or a regression over 2% elsewhere, is not shipped.
+
+### 7.1 Shipped: patch 0010, `TF_FLASHNEXT_QSA_TC=1` (opt-in, not bit-exact)
+
+`fn_qsa_scores_tc` (`flashnext_qsa_tc.cuh`) computes `relu(q . k)` summed over the four indexer heads with `mma.sync m16n8k16` bf16 and fp32 accumulation, 16 query rows (64 mma rows, 4 heads each) by 256 pooled blocks a CTA, each warp 32 blocks, the head sum by two lane shuffles. Products and operands are the SIMT kernel's; only the add order differs (the SIMT kernel's shuffle tree is part of its bits, so tensor cores cannot reproduce it). Prompt passes only; paged caches and the decode lanes keep the exact kernel. The switch joins the prompt-cache policy key only when on.
+
+| Measurement | SIMT (default) | `QSA_TC=1` |
+| --- | ---: | ---: |
+| Kernel, 3,072 rows at position 60k, synthetic (`bench/h7.cu`) | 8.4 ms | 2.5 ms (3.4x) |
+| Kernel, 1,024 rows at 12k | 0.59-0.63 ms | 0.19-0.23 ms (2.7-3.1x) |
+| Prefill 64k (`wl.py pre64k`, 2 seeds, 2 runs) | 2,090 / 2,133 / 2,106 / 2,133 | 2,164 / 2,192 / 2,168 / 2,197 (+2.8%) |
+| Prefill 16k (2 seeds, 2 runs) | 2,074 / 2,126 / 2,076 / 2,129 | 2,092 / 2,144 / 2,090 / 2,136 (+0.8%) |
+| `bench_streams` decode prose 1 / 5, code 1 / 5 (2 runs) | 54.9 / 222.2 / 47.7 / 196.1 | 54.7 / 221.9 / 47.9 / 195.9 (noise) |
+| `bench_streams` prefill 4k / 16k | 1,983 / 2,083-2,092 | 1,976-2,005 / 2,100-2,107 |
+
+Drift and quality gates:
+
+- Selection overlap, synthetic gaussian and correlated queries and blocks, 5 shapes up to 3,072 rows at 60k: top-512 sets identical to the SIMT kernel's in every sampled row (512 of 512); max relative score difference 2e-4 to 3e-4 (an ulp-scale add-order effect). One score of 3,072 x 15k came out 0 where SIMT had a tiny non-zero value.
+- `tools/exact.py` and `--pad 3000` with the switch on: PASS (draft, concurrency and chunking self-consistency hold). The `--pad 3000` hashes equal the exact path's (the flips need an actual near-tie).
+- `tools/toolcheck.py`: 3/3.
+- Replies, greedy, vs the exact path: 4k/16k prompts (`wave4/q.py`) 5 of 8 identical (docs4k-sum diverges at word 13 of 92, docs16k-sum at 50 of 94, docs16k-q at 30 of 89; the code and needle replies are identical and every needle is right); 76k-token prompts (`wave6/q64.py`: three needles at 20/55/90% depth and a listing) 4 of 4 identical.
+- With the switch unset (`tf-e2`): `exact.py`, `--pad 3000` and the 8 long-prompt replies are identical to the production image's.
+
+What it changes: the top-512 block selection of the 12 QSA layers can resolve a near-tie differently for contexts above 2,048 tokens, so a reply can diverge from the exact path in wording. It does not change anything below 2,048 tokens of context or anything in decode kernels other than verify passes that score above the top-512 threshold.
+
+### 7.2 Measured negatives and items not built
+
+| Item | Result | Why it is not shipped |
+| --- | --- | --- |
+| 1. `fn_qsa_select` in three radix passes (11/11/10 bits) | Identical `ids`/`nkr`/`spr` on 10 adversarial score distributions (ties, signed zeros, infinities, wide exponents, keys differing only in low or middle bits) and 6 shapes. But **slower**: +4% to +10% at 512 rows at 60k, +13% at 256 rows at 120k, +20-26% at 3k-12k positions (0.213 to 0.256 ms, 0.093 to 0.117 ms). The 2,048-bin histogram costs more shared-memory atomics and the cut scan spills (80 bytes of stack) | Slower, not faster; the expected 0.2% was never available |
+| 2. MTP head attention on the fused path | `TF_FLASHNEXT_ATTN_FUSED_MIN=128` routed the head's 256-row pieces to `fn_attn_fused`: prefill 16k 2,074/2,130 to 2,082/2,128, 64k 2,088/2,134 to 2,108/2,131 (all inside the +-1% run noise). The head's non-fused attention is 76 ms at 16k and 334 ms at 64k (about 1% of the pass), so even eliminating it could not reach 2% | Under the 2% bar, measured |
+| 3. Shared expert on the prompt MXFP8 tile (`TF_FLASHNEXT_PROMPT_SHARED_MX=1`, already in 0006) | Prefill 16k 2,077/2,131/2,145 to 2,095/2,142/2,158 (+0.8%); 4k 2,151/2,156/2,163 to 2,165/2,183/2,200 (+1.0%); a repeat of the default and the switch gave +0.1% at 16k. It also changes one `exact.py` hash (wave 1) | Under the 2% bar and not bit-exact |
+| 4. Warp-specialised or pipelined `fn_attn_fused_kv8_raw` | Not built. The kernel is 429 ms of the 16k pass (6.1%) and about 4.8% at 64k (600 calls x 2.5 ms); a 5% kernel gain is 0.3% end to end, and the 2% bar would need roughly 40% faster. Two earlier restructurings (paired tiles +15% slower, heads-outer scores 3.2x slower) and the occupancy probes in the wave 4 report (kernel scales almost linearly with CTAs/SM, 4 per SM already) leave no credible route to that | Bounded below the bar by the profile; no kernel written |
+| 6. NVFP4 requantised MTP routed experts | Not built. The whole MTP draft chain is 8.7 ms of a 67 ms C=1 round (13%, phase 0), of which the routed experts are a part; halving only their bytes cannot reach 2% net, and requantising the head to 4 bit lowers draft acceptance, which costs verify rows (each about 2.6 ms) | Bounded below the bar by the profile; no loader written |
+| 7. Chunkwise WY GDN prefill | Not built. `fn_gdn_fused` is 672 ms of the 16k pass (9.0%); a chunked FP32 form does about 3x the arithmetic of the sequential recurrence, so an SIMT version gains about 2.5x at best (roughly 5% end to end) and a tensor-core version needs a new triangular-solve, decay and state-update kernel, a drift gate against a recurrence that rounds through bf16 in several places, and the existing producer/chain overlap rewritten. Judged a multi-day task that this unattended run did not start | Not attempted; left for the owner's decision |
+
+Build notes: each rebuild with `phase0/build_img.sh` took 3 m 40 s to 3 m 55 s, with the same warnings as waves 1-5. Items 5 (scores on tensor cores) is 7.1.

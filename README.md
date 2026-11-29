@@ -39,7 +39,7 @@ is unchanged.
 ## Performance
 
 > **The sparkDash tables below are the v1.1.4 build's** (TensorFold v1.1.4 with its patches `0001` to `0017`, 2026-10-27). The recipe now builds
-> TensorFold v1.2.7 with patches `0001` to `0009` ([What the patches are](#what-the-patches-are); the A/B below ran on `0001` to `0004`); sparkDash has not been
+> TensorFold v1.2.7 with patches `0001` to `0010` ([What the patches are](#what-the-patches-are); the A/B below ran on `0001` to `0004`); sparkDash has not been
 > re-run on it. What has been
 > measured is an A/B of the two builds with `tools/bench_streams.py` on the same Spark (2026-11-12, defaults, greedy, 256 tokens, median of 3,
 > every stream the same prompt; v1.2.7 here with its default 1,536-row passes):
@@ -451,6 +451,7 @@ Every setting lives in [`scripts/config.sh`](scripts/config.sh). Override it fro
 | `TF_FLASHNEXT_HEAD_TWOSTAGE` | `1` | patch 0007: the verify pass's `lm_head` in two exact stages. Same bits; `0` restores the old path |
 | `TF_FLASHNEXT_ATTN_RAW` | `1` | patch 0009: prompt attention stages raw fp8 KV codes (needs `KV_DTYPE=fp8`). Same bits; `0` restores the old path |
 | `TF_FLASHNEXT_PROMPT_FP4_TC` | `0` | patch 0008: `1` runs the prompt passes' routed MoE `gate_up` on block-scaled FP4 mma (about +12-15% prefill). Changes the numbers |
+| `TF_FLASHNEXT_QSA_TC` | `0` | patch 0010: `1` scores the QSA indexer of prompt passes on bf16 tensor cores (about +3% prefill at 64k, +1% at 16k). Changes the top-512 near-ties, so replies can differ |
 | `TF_FLASHNEXT_WARM_AHEAD` | `1` | the next prompt chunk's n-gram rows are hinted to the page cache during the current one (upstream opt-in) |
 | `TF_FLASHNEXT_SAMPLED_HEADS` / `TF_FLASHNEXT_KEEP_LATE` / `TF_FLASHNEXT_SHARED_SIDE` / `TF_FLASHNEXT_GDN_LANES` | `1` | v1.2.7's defaults, listed so a `.env` can turn them off: sampled requests in the batched draft pass, pending DeltaNet rows instead of a replay, the shared expert on a side stream, a shared round's DeltaNet steps in one launch (the v1.1.4 build's patches 0007, 0012 and 0016) |
 | `TF_FLASHNEXT_HEAD_KV` | unset | `fp8` keeps the MTP head's own cache in fp8 under `KV_DTYPE=fp8`; unset, it stays bf16 while the stream fits its charge (patch 0003) |
@@ -524,6 +525,7 @@ Drafted replies are still checked: a drafted reply matches `"draft": false`.
 | `0007` | the verify pass's `lm_head` in two exact stages (a provable bound with an exact BF16 fallback) and one synchronize for a group's draws, 5.38 to 1.97 ms. Same bits; `TF_FLASHNEXT_HEAD_TWOSTAGE=0` restores the old path |
 | `0008` | opt-in W4A4: routed MoE `gate_up` of prompt passes on Blackwell's block-scaled FP4 mma (`sm_121a` `mxf4nvf4`), about +12-15% prefill. Changes the numbers (`tools/exact.py` hashes differ): `TF_FLASHNEXT_PROMPT_FP4_TC=1` turns it on, default `0` |
 | `0009` | prompt attention over the fp8 KV cache stages the raw codes and converts in registers (`fn_attn_fused_kv8_raw`, 4 CTAs an SM), about 25% faster attention. Same bits; `TF_FLASHNEXT_ATTN_RAW=0` restores the old path |
+| `0010` | opt-in: the QSA indexer's block scores of prompt passes on bf16 tensor cores (`fn_qsa_scores_tc`, about 3x the SIMT kernel), +2.8% prefill at 64k tokens, +0.8% at 16k. Changes the top-512 near-ties: `TF_FLASHNEXT_QSA_TC=1` turns it on, default `0` |
 
 The v1.1.4 build carried seventeen patches. v1.2.7 has most of the rest itself, and the recipe sets its switches for them in `scripts/config.sh`:
 
@@ -592,7 +594,7 @@ covers this repository's scripts only.
 - **Zig CUDA serving path and CUDA family registry:** Jürgen Schmied ([jschmied](https://github.com/jschmied)), in
   [TensorFold PR #443](https://github.com/ashhart/TensorFold/pull/443)
   (commit [`59e77e8`](https://github.com/ashhart/TensorFold/commit/59e77e8f4b875ce0e863a8c896fc8e424bc539ac)).
-- **The patches in `patches/` (0001 to 0004, 0006 to 0009):** written by MiaAI-Lab (Mia's AI Lab), MIT License. They modify
+- **The patches in `patches/` (0001 to 0004, 0006 to 0010):** written by MiaAI-Lab (Mia's AI Lab), MIT License. They modify
   TensorFold's own Flash Next CUDA engine (code by Ash Hart and the TensorFold contributors, under TensorFold's licenses). The list, with where each
   idea comes from, is in [`CREDITS.md`](CREDITS.md): the vision tower (0001, 0002), fp8 KV (0003; the format adapted from MiaAI-Lab's GLM recipe patch 0038)
   and the MXFP8 prompt tile (0004).
