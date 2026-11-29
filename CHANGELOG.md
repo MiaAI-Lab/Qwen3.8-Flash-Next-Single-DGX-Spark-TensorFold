@@ -1,9 +1,21 @@
 # Changelog
 
 Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:v1.2.7-93a2e93`, built by
-`scripts/prepare.sh` from TensorFold v1.2.7 (`93a2e93e`) plus `patches/` (0001 to 0010).
+`scripts/prepare.sh` from TensorFold v1.2.7 (`93a2e93e`) plus `patches/` (0001 to 0011).
 
 ## Unreleased
+
+**2026-11-29: patch 0011: opt-in chunkwise (WY) DeltaNet prefill (`TF_FLASHNEXT_GDN_WY=1`, default off).**
+The 36 DeltaNet layers' recurrence of prompt passes (128 rows or more, no prompt-cache mark inside) can run chunkwise:
+`fn_gdn_wy` takes 16-row chunks in the WY form (fp32 forward substitution and decays, the products on bf16 `mma` with fp32
+accumulation and hi/lo operands, the state in registers, producer warps a chunk ahead of the consumer warps; a CTA holds 99 KB of
+shared memory here, so 64-row chunks do not fit). It is 2.2-2.5x the sequential `fn_gdn_fused` (3,072 rows 3.60 to 1.53 ms, 16,384 rows
+19.3 to 7.9 ms) and is +5.3% to +6.6% prefill at 16k tokens and +3.4% to +7.0% at 64k (`bench_streams` 4k/16k/63k 1,969/2,097/2,105 to
+2,086/2,209/2,177 tok/s), decode untouched. Not bit-exact: against a double-precision recurrence the readout error is the existing
+kernel's bf16 rounding noise (1.0e-3 of the row rms both), 0.5 to 1.6% of the layer's bf16 outputs flip by one ulp, the state differs
+by about 1e-5 (5e-5 on near-identical keys with beta near 1). `exact.py`, `exact.py --pad 3000` and `toolcheck.py` pass with it on;
+the 76k-token needles and listing replies are identical to the exact path and 5 of 8 4k/16k greedy replies differ in wording (every
+needle right). Default off: the image keeps its hashes and replies.
 
 **2026-11-29: patch 0010: opt-in tensor-core QSA indexer scores (`TF_FLASHNEXT_QSA_TC=1`, default off); four other ideas measured and dropped.**
 `fn_qsa_scores_tc` computes the indexer's relu(q . k) head sums with bf16 `mma` and fp32 accumulation, about 3x the SIMT

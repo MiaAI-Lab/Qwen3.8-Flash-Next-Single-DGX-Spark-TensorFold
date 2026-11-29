@@ -158,6 +158,12 @@ export TF_FLASHNEXT_PROMPT_FP4_TC="${TF_FLASHNEXT_PROMPT_FP4_TC:-0}"
 # scores kernel, +2.8% prefill at 64k tokens (+0.8% at 16k). Same products, another add order, so a near-tie at the top-512 cut can
 # go the other way and replies can differ from the exact path (tools/exact.py self-consistency still holds); 0 keeps the exact bits.
 export TF_FLASHNEXT_QSA_TC="${TF_FLASHNEXT_QSA_TC:-0}"
+# Opt-in (patch 0011): =1 runs the DeltaNet recurrence of prompt passes of 128 rows or more chunkwise (the WY form, 16-row chunks, bf16
+# tensor cores with fp32 accumulation and hi/lo operands, the triangular solve and decays in fp32): the recurrence kernel is 2.2-2.5x
+# faster, +4-5% prefill at 16k and 64k tokens. Another order of sums, so outputs differ from the exact path by bf16 rounding flips
+# (0.5-1.6% of the layer's outputs by one ulp, state error ~1e-5) and replies can differ in wording; decode, verify passes, passes with
+# a prompt-cache mark inside and short passes keep the exact kernel. 0 keeps the exact bits.
+export TF_FLASHNEXT_GDN_WY="${TF_FLASHNEXT_GDN_WY:-0}"
 # The draft chain stops on the running product of its draft probabilities: keep draft j while p1*...*pj >= 0.4 (v1.2.7's default
 # TF_FLASHNEXT_CONFIDENCE, the rule patch 0017 restored). Beside other open streams v1.2.7 switches greedy chains to a 0.6 floor a
 # draft; TF_FLASHNEXT_SHARED_DRAFTS=0 keeps the product rule there too, as patch 0017 did up to 5 streams. Only draft rows change.

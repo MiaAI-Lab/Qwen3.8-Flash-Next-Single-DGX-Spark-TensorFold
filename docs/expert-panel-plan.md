@@ -192,7 +192,7 @@ What it changes: the top-512 block selection of the 12 QSA layers can resolve a 
 | 3. Shared expert on the prompt MXFP8 tile (`TF_FLASHNEXT_PROMPT_SHARED_MX=1`, already in 0006) | Prefill 16k 2,077/2,131/2,145 to 2,095/2,142/2,158 (+0.8%); 4k 2,151/2,156/2,163 to 2,165/2,183/2,200 (+1.0%); a repeat of the default and the switch gave +0.1% at 16k. It also changes one `exact.py` hash (wave 1) | Under the 2% bar and not bit-exact |
 | 4. Warp-specialised or pipelined `fn_attn_fused_kv8_raw` | Not built. The kernel is 429 ms of the 16k pass (6.1%) and about 4.8% at 64k (600 calls x 2.5 ms); a 5% kernel gain is 0.3% end to end, and the 2% bar would need roughly 40% faster. Two earlier restructurings (paired tiles +15% slower, heads-outer scores 3.2x slower) and the occupancy probes in the wave 4 report (kernel scales almost linearly with CTAs/SM, 4 per SM already) leave no credible route to that | Bounded below the bar by the profile; no kernel written |
 | 6. NVFP4 requantised MTP routed experts | Not built. The whole MTP draft chain is 8.7 ms of a 67 ms C=1 round (13%, phase 0), of which the routed experts are a part; halving only their bytes cannot reach 2% net, and requantising the head to 4 bit lowers draft acceptance, which costs verify rows (each about 2.6 ms) | Bounded below the bar by the profile; no loader written |
-| 7. Chunkwise WY GDN prefill | Not built. `fn_gdn_fused` is 672 ms of the 16k pass (9.0%); a chunked FP32 form does about 3x the arithmetic of the sequential recurrence, so an SIMT version gains about 2.5x at best (roughly 5% end to end) and a tensor-core version needs a new triangular-solve, decay and state-update kernel, a drift gate against a recurrence that rounds through bf16 in several places, and the existing producer/chain overlap rewritten. Judged a multi-day task that this unattended run did not start | Not attempted; left for the owner's decision |
+| 7. Chunkwise WY GDN prefill | Not built. `fn_gdn_fused` is 672 ms of the 16k pass (9.0%); a chunked FP32 form does about 3x the arithmetic of the sequential recurrence, so an SIMT version gains about 2.5x at best (roughly 5% end to end) and a tensor-core version needs a new triangular-solve, decay and state-update kernel, a drift gate against a recurrence that rounds through bf16 in several places, and the existing producer/chain overlap rewritten. Judged a multi-day task that this unattended run did not start | Not attempted in wave 6; built and shipped as patch 0011 in wave 7 (section 8) |
 
 Build notes: each rebuild with `phase0/build_img.sh` took 3 m 40 s to 3 m 55 s, with the same warnings as waves 1-5. Items 5 (scores on tensor cores) is 7.1.
 
@@ -212,3 +212,63 @@ Image rebuilt once with `PULL=0 ./scripts/prepare.sh` (patches 0001-0010, `b0112
 | Prefill ~63k tok (bench_streams) | not measured in section 6 | 2,104 | exact path; `QSA_TC=1` gave +2.8% in 7.1 |
 
 The default image's behaviour is unchanged by design: patch 0010 only adds a kernel and a switch that is off. `tools/exact.py` and `--pad 3000` PASS with every text and token hash identical to the 0001-0009 image (`diff` of the id/hash columns against `wave4/q/w4m0_exact*.txt`: none), `tools/toolcheck.py` 3/3, `/health` ok. Wave 6 therefore adds one opt-in switch and four recorded negatives; it does not change the default numbers in section 6.
+
+---
+
+## 8. Wave 7: chunkwise (WY) GDN prefill, patch 0011 (2026-11-29, `opt-wave7` in the tf-src checkout)
+
+Phase 4 / item 7, built and shipped as opt-in `TF_FLASHNEXT_GDN_WY=1` (default 0). Kernel `fn_gdn_wy` (`flashnext_gdn_wy.cuh`, in the `flashnext_batch` image), launched in place of `fn_gdn_fused` for a lone stream's pass of 128 rows or more on the whole heads with no prompt-cache mark inside; every other pass (decode, verify, short, marked, lanes, the `_h8` rank halves) keeps the sequential kernel.
+
+### 8.1 How the existing recurrence rounds (what the drift is measured against)
+
+State and arithmetic are fp32 and compiled `--fmad=false`; there is no bf16 in the recurrence itself. bf16 enters at the edges: the conv+silu output of q, k and v is rounded to bf16 (q and k then L2-normalised in fp32), beta = bf16(sigmoid), the readout `o` is rounded to bf16 per element, and the gated norm rounds `y*rinv`, `*norm_w` and `*sigmoid(z)` to bf16 again before the bf16 output. g = exp(-exp(a_log) softplus(a+dt)) stays fp32. So against a double-precision recurrence on the same q/k/v/g/beta (`bench/h8.cu`, 4-8 heads, 3,072 to 16,384 rows, real a_log/dt/conv/norm weights of layers 0, 17 and 40, state warmed over 2,048 rows) the existing kernel's error is its output rounding: mean 1.0e-3 of the row rms (0.18 bf16 ulp), state error 1e-8 to 1e-5 relative.
+
+### 8.2 Drift of the new kernel (same harness, same inputs, 8,192 rows, correlated keys, sigma 3, layer 40)
+
+| Operands per product (A fp32 split hi+lo in bf16; terms) | readout error / row rms vs double (existing kernel: 1.00e-3) | state rel. L2 vs the existing kernel | outputs differing from the existing kernel | kernel time, 8,192 rows (4-producer-warp build; the shipped kernel takes 3.96 ms) |
+| --- | ---: | ---: | ---: | ---: |
+| all three terms hi*hi, lo*hi, hi*lo (shipped) | 1.00e-3 | 1.0e-5 | 0.64% (one bf16 ulp) | 4.78 ms |
+| bf16, one term everywhere | 2.78e-3 | 3.0e-3 | 55% | 4.77 ms |
+| fp16, one term everywhere | 1.08e-3 | 3.7e-4 | 15% | 4.99 ms |
+| bf16, one term on `q S^T` and `P delta` only | 1.98e-3 | 8.5e-6 | 44% | 7.72 ms (older build) |
+
+One bf16 term is 2.8x the existing noise and fp16 has a range hazard on the state, and neither is measurably faster (the kernel is bound by its non-tensor phases, below), so all products take the three terms. Adversarial inputs (near-identical keys across 4,096 rows, beta near 1, decay near 1, sigma up to 10): readout error equal to the existing kernel's (9.6e-4 to 1.05e-3 both), state 4e-5 to 6e-5 relative to the existing kernel, nothing diverged. Row counts 1, 5, 16, 17, 31, 33, 47, 64, 100, 129, 1,000: all as above (no hang, partial chunks right).
+
+### 8.3 What was built, and the 64-row chunk that did not fit
+
+A CTA may hold 99 KB of shared memory on this part (101,376 bytes opt-in, 48 SMs), so the plan's BT = 64 with fp32 operands does not fit (K, Q, V and Wm alone are 128 KB). `fn_gdn_wy` uses 16-row chunks: per value head, with c the running sum of log g in the chunk, `(I + A) Z = [beta v | beta gamma k]` by fp32 forward substitution (A[j][l] = beta_j e^(c_j-c_l) k_j.k_l), `delta = Um - Wm S^T`, `y = gamma q S^T + P delta` (P[j][l] = e^(c_j-c_l) q_j.k_l), `S' = gamma_C S + delta^T (e^(c_C-c_l) k_l)`. The decays are exp of differences of the fp32 running sum, the solve is fp32 FMA, the products are `mma m16n8k16` bf16 with fp32 accumulate and hi/lo operand splits. A warp owns 16 value rows of the state in the accumulator layout, so every product reads the state as the A operand and the update writes it back as the C operand; the state never leaves registers. 8 consumer warps run the products and the gated norm, 8 producer warps make the next chunk's conv/silu/norms/gates, A, P and the solve into the second of two buffer sets (named barriers FULL/EMPTY), 90,176 bytes of shared memory, 512 threads, 128 registers, no spills. A plain SIMT version was not built: a chunked fp32 form does about 1.5x the arithmetic of the recurrence, and 15 TFLOP/s of fp32 FMA against the sequential kernel's 5.5 gave an optimistic 2.3x (about 5% end to end), above the 3% stop rule, while the tensor-core form was the one that could clear it with margin.
+
+Kernel time, 3,072 rows (one prompt chunk of one layer), `fn_gdn_fused` 3.59 ms in the same harness (3.09 ms in the phase 0 trace of the real pass):
+
+| Stage | Time | vs the existing |
+| --- | ---: | ---: |
+| 32-row chunks, one CTA, all phases in turn, 3-term mma | 3.92 ms | 0.92x |
+| + L2 prefetch of the next chunk, branch-free loads, fast exp/div in the front and the gated norm | 2.15 ms | 1.67x |
+| 16-row chunks, 4 producer + 8 consumer warps, double buffered | 1.83 ms | 1.96x |
+| + next chunk's loads in flight during the solve, 8 producer warps | 1.53-1.61 ms | 2.2-2.35x |
+
+Final, shipped kernel against `fn_gdn_fused`: 256 rows 0.155 vs 0.346 ms (2.24x), 1,024 rows 0.548 vs 1.245 (2.27x), 3,072 rows 1.53 vs 3.60 (2.36x), 8,192 rows 3.96 vs 9.44 (2.39x), 16,384 rows 7.86 vs 19.3 (2.46x). Measured mma peak on this part is 5.5 clocks per `m16n8k16` per SM (86 TFLOP/s bf16); the consumers' three-term products are about 60% of that and the rest is latency in the producers' conv/silu, write, solve and the gated norm, which is why fewer terms did not help.
+
+### 8.4 End to end (tf-src build `tf-w1`, same binary with the switch off and on, `wl.py`, same seeds, then the rebuilt image)
+
+| Measurement | Switch off | `TF_FLASHNEXT_GDN_WY=1` | Gain |
+| --- | ---: | ---: | ---: |
+| Prefill 16k, dev binary, seeds 11-15 | 2,083 / 2,136 / 2,157 / 2,173 / 2,174 | 2,177 / 2,230 / 2,253 / 2,318 / 2,316 | +5.3% (means) |
+| Prefill 4k, dev binary, seeds 21-23 | 2,170 / 2,183 / 2,189 | 2,231 / 2,245 / 2,253 | +2.8% |
+| Prefill 64k, dev binary, seeds 31-32 | 2,130 / 2,143 | 2,223 / 2,234 | +4.3% |
+| Prefill 16k, final image, seeds 11-13 | 2,186 / 2,195 / 2,208 | 2,334 / 2,342 / 2,330 | +6.6% |
+| Prefill 64k, final image, seeds 31-32 | 2,073 / 2,112 | 2,243 / 2,264 | +7.0% |
+| `bench_streams` prefill 4k / 16k / 63k, final image, `--reps 1` | 1,969 / 2,097 / 2,105 | 2,086 / 2,209 / 2,177 | +5.9% / +5.3% / +3.4% |
+| `bench_streams` decode prose 1 / 5, code 1 / 5 | 55.9 / 221.5 / 48.1 / 196.0 | 55.7 / 223.4 / 48.1 / 196.7 | noise (decode never uses the kernel) |
+
+The phase 0 profile said GDN was 9.0% of the 16k pass (672 ms) and capped the gain at +9.9%; the measured gain is 55% to 65% of that cap; from the kernel ratio the 36 layers' recurrence went from about 672 ms to about 280 ms at 16k.
+
+### 8.5 Gates
+
+- Switch off: `exact.py`, `exact.py --pad 3000` and the 8 + 4 long-prompt replies are identical to the wave 6 image's (hash columns `diff` clean, `qcmp` 8/8 and 4/4), on the dev binary and on the rebuilt image.
+- Switch on: `exact.py` PASS (draft and concurrency self-consistency; its prompts are under 128 rows, so the hashes equal the exact path's), `exact.py --pad 3000` PASS (the 3,000-token prompts do take the kernel; the hashes also equal the exact path's), `toolcheck.py` 3/3, on the dev binary and on the rebuilt image.
+- Reply quality, greedy, against the exact path: 4k/16k prompts (`wave4/q.py`) 3 of 8 identical (docs4k-sum diverges at word 30 of 92, docs4k-q 41/90, docs16k-sum 50/94, docs16k-q 71/89, code16k 10/53; code4k and both needles identical and every needle right); 76k-token prompts (`wave6/q64.py`: three needles at 20/55/90% depth and a listing) 4 of 4 identical. The diverging replies read as equivalent answers worded differently (a one-token near-tie flips and the rest follows); with `QSA_TC=1` in wave 6 it was 5 of 8 identical.
+
+### 8.6 Production container
+
+Image rebuilt once with `PULL=0 ./scripts/prepare.sh` (patches 0001-0011, `ce70af7963b6`; the previous image is kept as `tensorfold-qwen38:pre-wave7`, `b0112d4e8293`) and started with `./start.sh` defaults, so `TF_FLASHNEXT_GDN_WY=0`: every hash and reply is the wave 6 image's, and the switch is one `TF_FLASHNEXT_GDN_WY=1 ./start.sh restart` away.
