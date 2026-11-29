@@ -292,7 +292,7 @@ index 50d5497..be2d75b 100644
          .fp8g => try fp8(self.k, self.stream, s.picks, s.mixed, owned.view(), plan, pairs, n, s.y, s.moe_act, s.slots),
          else => return error.UnsupportedQuantization,
 diff --git a/zig/src/families/flashnext/cuda_nvfp4_tile.zig b/zig/src/families/flashnext/cuda_nvfp4_tile.zig
-index 3c513a8..804b437 100644
+index 3c513a8..a3026a6 100644
 --- a/zig/src/families/flashnext/cuda_nvfp4_tile.zig
 +++ b/zig/src/families/flashnext/cuda_nvfp4_tile.zig
 @@ -14,9 +14,26 @@ pub fn size(k: anytype, n: usize) usize {
@@ -302,7 +302,7 @@ index 3c513a8..804b437 100644
 +fn isExpertFast(k: anytype) bool {
 +    const T = @TypeOf(k);
 +    const S = if (@typeInfo(T) == .pointer) @typeInfo(T).pointer.child else T;
-+    return if (@hasField(S, "forms")) isExpertFast(k) else false;
++    return if (@hasField(S, "forms")) k.forms.expert_fast else false;
 +}
 +
 +/// Prompt passes with expert_fast always use the prompt tile so a row's bits never depend on chunk size or resume offset.
@@ -323,6 +323,24 @@ index 3c513a8..804b437 100644
      const launch = if (pt == 16) &cuda.experts_waves.run else &cuda.experts.Nvfp4Experts.runFact;
      return launch(&k.nvfp4, s, epi, in, l, p, out, items, skip);
  }
+@@ -24,3 +41,17 @@ pub fn run(k: anytype, pt: usize, s: cuda.Stream, epi: cuda.experts.Epi, in: cud
+ test {
+     _ = @import("cuda_nvfp4_tile_test.zig");
+ }
++
++test "isExpertFast reads forms.expert_fast without recursing and defaults false without forms" {
++    const WithForms = struct { forms: struct { expert_fast: bool, fact_rows: usize = 64 }, expert_tile: ?u8 = 1 };
++    const WithoutForms = struct { expert_tile: ?u8 = 1 };
++    var on: WithForms = .{ .forms = .{ .expert_fast = true } };
++    var off: WithForms = .{ .forms = .{ .expert_fast = false } };
++    var bare: WithoutForms = .{};
++    try std.testing.expect(isExpertFast(&on));
++    try std.testing.expect(!isExpertFast(&off));
++    try std.testing.expect(!isExpertFast(&bare));
++    try std.testing.expectEqual(cuda.experts.promptTile(.nvfp4), sizeFor(&on, 1, true));
++    try std.testing.expectEqual(@as(usize, 16), sizeFor(&on, 1, false));
++    try std.testing.expectEqual(@as(usize, 16), sizeFor(&off, 1, true));
++}
 diff --git a/zig/src/families/flashnext/cuda_prompt_knobs.zig b/zig/src/families/flashnext/cuda_prompt_knobs.zig
 index 672d80b..9239ba4 100644
 --- a/zig/src/families/flashnext/cuda_prompt_knobs.zig
