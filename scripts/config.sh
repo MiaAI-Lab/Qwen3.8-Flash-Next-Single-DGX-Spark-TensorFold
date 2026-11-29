@@ -143,6 +143,17 @@ export TF_FLASHNEXT_PROMPT_EXPERT_TILE="${TF_FLASHNEXT_PROMPT_EXPERT_TILE:-2}"
 # +7-9% prefill; calls of 128 rows or fewer take its 64 x 64 form, same bits, so short prompts are not slower). Unlike the switches above it changes a prompt's numbers (within the exact kernels' rounding bound; each row's bits
 # do not depend on its chunk, so replies stay independent of drafting and batching); 0 keeps the exact kernels.
 export TF_FLASHNEXT_PROMPT_MX128="${TF_FLASHNEXT_PROMPT_MX128:-1024}"
+# Patches 0006, 0007 and 0009: the same bits as the kernels they replace (tools/exact.py hashes unchanged), 0 restores the old path.
+# HC_UPMIX: the hyper-connection up-projection mixes its own rows in its epilogue, so the [M, 10240] up rows never reach memory
+# (0006; the MXFP8 shared expert's down also writes its slot directly). HEAD_TWOSTAGE: the verify pass's lm_head in two exact
+# stages and one synchronize for a group's draws (0007). ATTN_RAW: prompt attention over the fp8 KV cache stages the raw codes
+# and converts in registers (0009, with KV_DTYPE=fp8).
+export TF_FLASHNEXT_HC_UPMIX="${TF_FLASHNEXT_HC_UPMIX:-1}"
+export TF_FLASHNEXT_HEAD_TWOSTAGE="${TF_FLASHNEXT_HEAD_TWOSTAGE:-1}"
+export TF_FLASHNEXT_ATTN_RAW="${TF_FLASHNEXT_ATTN_RAW:-1}"
+# Opt-in W4A4 (patch 0008): =1 runs the prompt passes' routed MoE gate_up on Blackwell's block-scaled FP4 mma (sm_121a mxf4nvf4,
+# activations quantized to NVFP4): about 2,300-2,400 tok/s prefill (+12-15%). It changes the numbers (exact.py hashes differ); 0 keeps them.
+export TF_FLASHNEXT_PROMPT_FP4_TC="${TF_FLASHNEXT_PROMPT_FP4_TC:-0}"
 # The draft chain stops on the running product of its draft probabilities: keep draft j while p1*...*pj >= 0.4 (v1.2.7's default
 # TF_FLASHNEXT_CONFIDENCE, the rule patch 0017 restored). Beside other open streams v1.2.7 switches greedy chains to a 0.6 floor a
 # draft; TF_FLASHNEXT_SHARED_DRAFTS=0 keeps the product rule there too, as patch 0017 did up to 5 streams. Only draft rows change.
