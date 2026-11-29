@@ -123,11 +123,10 @@ The Python numbers come from an earlier run with its own settings, so read these
 
 ### Checks
 
-On the v1.3.7 build with patches `0002` to `0005`, `0007` and `0008` (2026-11-28, one Spark, `VIDEO=0`): `zig build test-cuda-host` (524/524 steps,
-0 failed), `zig build compile-cuda-tests`, `scripts/prepare.sh` (`fatbins native video`), and the `scripts/harden.sh` boot gate all pass. Upstream v1.3.7
+On the v1.3.7 build with patches `0002` to `0005`, `0007` and `0008` (2026-11-29, one Spark, `VISION=0`, `CONTEXT=65536`, `PARALLEL=5`, `VIDEO=0`, all recipe defaults on): `zig build test-cuda-host` (524/524 steps,
+0 failed), `zig build compile-cuda-tests`, `scripts/prepare.sh` (`fatbins native video`), the `scripts/harden.sh` boot gate, boot window self-check (1,176/1,176 widths 1–48), `tools/exact.py` (538 drafts accepted), `tools/exact.py --pad 3000` (555 drafts accepted), `tools/toolcheck.py` 3/3, and `tools/prompt_reuse.py 30000` (31,557 tokens cold in 12.35 s, follow-ups worst 99.3%) all pass. Upstream v1.3.7
 fixes `TF_FLASHNEXT_PREFILL_MTP_LEAN=1` ([TensorFold#5358](https://github.com/ashhart/TensorFold/pull/5358), closing
-[TensorFold#5332](https://github.com/ashhart/TensorFold/issues/5332)), so patch `0006` is retired and `TF_FLASHNEXT_PREFILL_MTP_LEAN=1` stays on. Live
-serving checks (`exact.py`, `toolcheck.py`, `visioncheck.py`, `prompt_reuse.py`, needle, `context_boundary.py`) have not yet been run on v1.3.7.
+[TensorFold#5332](https://github.com/ashhart/TensorFold/issues/5332)), so patch `0006` is retired and `TF_FLASHNEXT_PREFILL_MTP_LEAN=1` stays on. Not yet re-run on v1.3.7: `tools/visioncheck.py`, the 200k needle, and `tools/context_boundary.py`.
 
 On the v1.3.6 build with patches `0002` to `0005` (2026-11-27, one Spark, the defaults, `VIDEO=0`): `zig build test-cuda-host` (510/510 steps,
 9,818 passed, 52 skipped) and `compile-cuda-tests`, and `tools/exact.py` on ten fresh servers (v1.3.6 with and without

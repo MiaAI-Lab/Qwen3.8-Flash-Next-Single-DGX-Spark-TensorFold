@@ -17,8 +17,7 @@ Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:
   `0007` rebases onto `tf_qmmf_many*` (#3131), keeps `qmmf_group.Kind`'s existing indices intact (putting `.mxfp8`/`.mxfp8_half` at the end),
   and guards `hooks.prompt` for host-test mocks. `0008` guards `forms.expert_fast` for host-test mocks and updates `environment_flashnext_test.zig`'s
   switch count for `TF_FLASHNEXT_PDL` and `TF_FLASHNEXT_PROMPT_EXPERT_FAST`.
-- Checked on v1.3.7: `zig build test-cuda-host` (524/524 steps, 0 failed), `compile-cuda-tests`, full `scripts/prepare.sh` image build (`fatbins native video`),
-  `scripts/harden.sh` boot gate, and offline recipe checks. Live GPU A/B and serving checks not yet run on v1.3.7 (another server was occupying the Spark's GPU).
+- Checked on v1.3.7 (2026-11-29, one Spark, `VISION=0`, `CONTEXT=65536`, `PARALLEL=5`, `fp8` KV, all recipe defaults on including `PREFILL_MTP_LEAN=1`, `WINDOW_CHECK=1`, `ATTN_LANES=1`, `FUSED_SPLIT=1`, `PDL=1`, `PROMPT_MX128=640`, `PROMPT_EXPERT_FAST=1`, `CHUNK_SOLO=4096`): `zig build test-cuda-host` (524/524 steps, 0 failed), `compile-cuda-tests`, full `scripts/prepare.sh` image build (`fatbins native video`), `scripts/harden.sh` boot gate, window self-check (1,176/1,176 widths 1–48), `exact.py` (538 drafts accepted), `exact.py --pad 3000` (555 drafts accepted, proving `PREFILL_MTP_LEAN=1` past 3k tokens), `toolcheck.py` 3/3, and `prompt_reuse.py 30000` (cold 31,557 tokens in 12.35 s, follow-ups worst 99.3%), all passing. Not yet re-run on v1.3.7: `visioncheck.py`, the 200k needle and `context_boundary.py`.
 
 **2026-11-27: TensorFold v1.3.5 to v1.3.6 (`f56b1420`, 511 commits): the same speed and the same replies; its two new Flash Next opt-ins stay off.**
 - `TF_REF`, the release archive (`libtfgrammar.so`, SHA-256 `7f979048…`, the release's own `.sha256`) and the image tag (`tensorfold-qwen38:v1.3.6-f56b142`)
