@@ -14,6 +14,9 @@ identical, but 3 of 8 4k/16k greedy replies diverge from the exact path. Default
 hashes. Dropped with measurements (details in [`docs/expert-panel-plan.md`](docs/expert-panel-plan.md) section 7):
 `fn_qsa_select` with three radix passes (identical selections, 4 to 25% slower), the MTP head's attention on the fused
 path (no change within noise), the shared expert on the prompt MXFP8 tile (`TF_FLASHNEXT_PROMPT_SHARED_MX=1`, +0.1 to
++0.8%). Final production container (`start.sh` defaults, patches 0001 to 0010): decode prose 55.7 and 223.6 tok/s (1 and 5
+streams), code 48.3 and 196.3, prefill about 4k/16k/63k 1,978/2,094/2,104 tok/s, i.e. the 0001-0009 numbers within run noise,
+with `exact.py` (also `--pad 3000`) hashes identical and `toolcheck.py` 3/3.
 +0.8%).
 **2026-11-30: `start.sh` refuses `CHECKPOINT=int4`.**
 [issue #98](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/issues/98) by

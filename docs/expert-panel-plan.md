@@ -195,3 +195,20 @@ What it changes: the top-512 block selection of the 12 QSA layers can resolve a 
 | 7. Chunkwise WY GDN prefill | Not built. `fn_gdn_fused` is 672 ms of the 16k pass (9.0%); a chunked FP32 form does about 3x the arithmetic of the sequential recurrence, so an SIMT version gains about 2.5x at best (roughly 5% end to end) and a tensor-core version needs a new triangular-solve, decay and state-update kernel, a drift gate against a recurrence that rounds through bf16 in several places, and the existing producer/chain overlap rewritten. Judged a multi-day task that this unattended run did not start | Not attempted; left for the owner's decision |
 
 Build notes: each rebuild with `phase0/build_img.sh` took 3 m 40 s to 3 m 55 s, with the same warnings as waves 1-5. Items 5 (scores on tensor cores) is 7.1.
+
+### 7.3 Final production container, before vs after wave 6
+
+Image rebuilt once with `PULL=0 ./scripts/prepare.sh` (patches 0001-0010, `b0112d4e8293`; the previous image is kept as `tensorfold-qwen38:pre-wave6`, `0b8c65016032`) and started with `./start.sh` defaults (so `TF_FLASHNEXT_QSA_TC=0`). "Before" = the section 6 "After, exact default" column (patches 0001-0009).
+
+| Workload | Before (section 6) | After wave 6, default | Note |
+| --- | ---: | ---: | --- |
+| Decode prose, 1 stream | 55.8 | 55.7 | noise |
+| Decode prose, 5 streams (total) | 223.0 | 223.6 | noise |
+| Decode code, 1 stream | 48.4 | 48.3 | noise |
+| Decode code, 5 streams (total) | 195.0 | 196.3 | noise |
+| dec5d, 5 distinct prompts (total) | 123.9 | 123.6-124.0 (3 runs) | noise |
+| Prefill ~4k tok (bench_streams) | 2,017 | 1,978 | the same code ran 1,983 in the `tf-e2` default A/B of the same day: session drift, not the patch |
+| Prefill ~16k tok (bench_streams) | 2,106 | 2,094 | same |
+| Prefill ~63k tok (bench_streams) | not measured in section 6 | 2,104 | exact path; `QSA_TC=1` gave +2.8% in 7.1 |
+
+The default image's behaviour is unchanged by design: patch 0010 only adds a kernel and a switch that is off. `tools/exact.py` and `--pad 3000` PASS with every text and token hash identical to the 0001-0009 image (`diff` of the id/hash columns against `wave4/q/w4m0_exact*.txt`: none), `tools/toolcheck.py` 3/3, `/health` ok. Wave 6 therefore adds one opt-in switch and four recorded negatives; it does not change the default numbers in section 6.
