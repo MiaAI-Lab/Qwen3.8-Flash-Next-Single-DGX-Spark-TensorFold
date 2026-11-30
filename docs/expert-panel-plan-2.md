@@ -140,3 +140,39 @@ Prefill on fresh prompts, same binary (`tf-c2`), a fresh server per arm, a disca
 Go line (plan): +3% at 16k and 250 ms saved: met (260 ms) with `FP4_TC` off, 3.5% with it on. (A first build that applied bf16 rows only to a subset of passes measured +2.5% at 16k with FP4_TC off and +4.7% with it on; the final build engages every 256-row pass.)
 
 Drift gate (switch on, dev binary): `exact.py` PASS (draft and concurrency self-consistency), `exact.py --pad 3000` PASS, `toolcheck.py` 3/3. Against the exact path: 3 of the 6 `exact.py` hashes differ (prompts 1, 3, 4: the rounding applies to decode too, so even short prompts leave the exact path), `q.py` 4k/16k greedy replies 3 of 8 identical (docs4k-sum diverges at word 13 of 92, docs4k-q 26/90, docs16k-sum 13/94, code4k 65/91, code16k 6/53; docs16k-q, both needles identical, every needle right), `q64.py` 76k replies 4 of 4 identical. Divergences are one-token near-ties flipping, as in waves 6 and 7, but earlier and more often than those two (the rounding touches every token step of every layer, not only prompts). Default off for that reason: the image keeps its hashes.
+
+### 6.10 Final production container, before and after wave 8 (the rebuilt image, `start.sh` defaults, `bench_streams --streams 1,5 --sizes 5000,20000,80000 --reps 1`)
+
+"Before" is the same image with `TF_FLASHNEXT_WARM_ASYNC=0` and `TF_FLASHNEXT_TABLE_WARM=0` (the pre-wave-8 behaviour; the numerics are untouched, so every hash is the wave 7 image's), run in the same session; the wave 7 image's own numbers (`wave7/final/bs_default.txt`) are given for reference. The image was rebuilt once (patches 0001-0013, `7c5c169e55b5`, `tf.patches` label `2d53e041c157`; the wave 7 image is kept as `tensorfold-qwen38:pre-wave8`, `ce70af7963b6`; `start.sh` built it before the first run because the patch set had changed).
+
+| Measurement | wave 7 image | before (switches off) | after (defaults) | after, `MOE_B16=1` (opt-in) |
+| --- | ---: | ---: | ---: | ---: |
+| decode prose 1 / 5 streams (tok/s) | 55.9 / 221.5 | 55.1 / 223.6 | 56.6 / 223.2 | 58.2 / 232.1 |
+| decode code 1 / 5 streams | 48.1 / 196.0 | 48.2 / 196.1 | 49.0 / 196.7 | 46.7 / 192.4 |
+| prefill 4k (tok/s) | 1,969 | 1,981 | **2,160** (+9.0%) | 2,252 |
+| prefill 16k | 2,097 | 2,079 | **2,260** (+8.7%) | 2,372 |
+| prefill 63k | 2,105 | 2,093 | **2,222** (+6.2%) | 2,326 |
+| prefill, fresh seeds 16k (`wl.py`, three seeds each) | - | 2,178 / 2,193 / 2,193 | 2,295 / 2,294 / 2,302 (**+5.0%**) | 2,409 / 2,405 / 2,403 |
+| prefill, fresh seeds 4k | - | 2,194 / 2,202 / 2,188 | 2,262 / 2,265 / 2,230 (+2.6%) | 2,369 / 2,347 / 2,373 |
+| sampled decode (temperature 1, top_k 20, 256 tokens), 1 stream, mean of 4 | - | 44.2 | 45.3 | - |
+| sampled decode, 5 streams, mean of 3 | - | 109.6 | 109.0 | - |
+
+Decode rows are within run-to-run noise (the prose and code replies are the same; the `MOE_B16` column's decode text differs, so its decode figures are not like-for-like, and its code 1-stream figure is 4.7% lower for that reason, not a kernel). The "before" and "after" prefill gains are partly the n-gram table being resident (TABLE_WARM) and partly the helper thread (patch 0012); in the dev A/B (6.2) the thread alone was +6.0% at 16k on fresh prompts, the table warm-up another +2.3%.
+
+Gates on the final image with defaults: `exact.py` PASS and its six hashes identical to the wave 7 image's; `exact.py --pad 3000` PASS, hashes identical; `toolcheck.py` 3/3. With `MOE_B16=1`: `exact.py` and `--pad 3000` PASS (self-consistency), `toolcheck.py` 3/3, hashes differ as described in 6.9.
+
+### 6.11 Summary of wave 8
+
+| Item | Outcome |
+| --- | --- |
+| 0 probes | `CHUNK_SOLO=8192` +4.5% / +3.5% and exact; FP8 mma peak 175 TFLOP/s (pass); acceptance moves 2.2% (fail); decode first-run penalty is cold n-gram reads (6%, down to 2% with the table warm-up) |
+| 1 prefill read-ahead off the driver thread | **Shipped**, patch 0012, exact, default on: +6.0% prefill at 16k on fresh prompts |
+| (2) table warm-up | **Shipped** as config (`TABLE_WARM=1`, exact): +2.3% prefill, first-run decode penalty 6% to 2%; item 2's draft-time gather not built (remainder under 2%) |
+| 3 decode GEMV retiling | Not built: `HALF_BELOW` sweep flat, ideal bound 5%, realistic under the bar |
+| 4 sampled two-stage head | Killed: fallback 46% at top_k 20 (52% before the seed change), sampled decode slower with it on |
+| 5 MTP-layer 4-bit | Not built (acceptance gate failed) |
+| 6 `CHUNK_SOLO=8192` | Exact; documented opt-in (costs 2.6 GiB of the prompt cache and a longer wait for a request that arrives during a lone prefill) |
+| 7 FP8 block-scaled prompt GEMM | Not built (a day-scale kernel; bound about +10%) |
+| 8 bf16 MoE slots | **Shipped as opt-in**, patch 0013 (`MOE_B16=1`): +3.7% to +5.0% prefill, not bit-exact |
+
+Needs the owner's decision: whether `TF_FLASHNEXT_TABLE_WARM=1` (now default: 26.8 GiB of reclaimable page cache, `free` shows about 1 GiB free) is acceptable beside the other containers; whether to enable `CHUNK_SOLO=8192` and `MOE_B16=1`.

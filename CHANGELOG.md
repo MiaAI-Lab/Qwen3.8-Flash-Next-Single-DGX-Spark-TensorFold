@@ -27,6 +27,7 @@ on fresh text gains another 2% (16k: 2,232 to 2,284 tok/s mean); same hashes. `T
 at 16k, replies identical to the 3,072-row passes, but 2.6 GiB less prompt cache. Measured and not shipped (plan 2, section 9): the decode-time
 draft-token n-gram gather (what is left after the table warm-up is under 2%), re-tiling the decode GEMVs (`TF_QMMF_HALF_BELOW` sweep flat), the sampled
 two-stage head (fallback 46% at top_k 20, not under 2%), MTP-layer 4-bit (acceptance moves 2.2%, not 1%).
+Final production container (`start.sh` defaults, patches 0001 to 0013, same image with the two switches off as "before"): `bench_streams` prefill 4k/16k/63k 1,981/2,079/2,093 to 2,160/2,260/2,222 tok/s (+9.0%/+8.7%/+6.2%); fresh-seed 16k 2,188 to 2,297 (+5.0%); decode prose 55.1/223.6 to 56.6/223.2 tok/s (1/5 streams), code 48.2/196.1 to 49.0/196.7, sampled decode 44.2/109.6 to 45.3/109.0; `exact.py` and `--pad 3000` hashes identical, `toolcheck.py` 3/3. With `MOE_B16=1`: prefill 2,252/2,372/2,326.
 
 **2026-11-29: patch 0011: opt-in chunkwise (WY) DeltaNet prefill (`TF_FLASHNEXT_GDN_WY=1`, default off).**
 The 36 DeltaNet layers' recurrence of prompt passes (128 rows or more, no prompt-cache mark inside) can run chunkwise:
