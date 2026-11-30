@@ -265,7 +265,7 @@ if smoke=$(curl -s --max-time 180 "$URL/v1/chat/completions" -H 'Content-Type: a
 else
   fail "the smoke test request failed; the server is still running"
 fi
-# with identities: each one, and the stock model, resumes its own prompt state and gives the same greedy reply (a ~12k-token prompt)
+# with identities, each one and the stock model must resume its own prompt state and give the same greedy reply (a ~12k-token prompt)
 ids=()
 while IFS= read -r entry; do
   entry=${entry%%=*}; entry=${entry//[[:space:]]/}; [[ -z "$entry" ]] || ids+=("$entry")

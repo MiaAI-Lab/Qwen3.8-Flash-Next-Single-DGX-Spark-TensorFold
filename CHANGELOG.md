@@ -6,13 +6,16 @@ Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:
 ## Unreleased
 
 **2026-11-30: `ABLIT=2` (new, opt-in) serves the stock model and the house-qsa abliteration side by side, per request.**
-Patches `0014` to `0016` ([Loke-60000](https://github.com/Loke-60000),
-[#87](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/pull/87)): a request whose `model` names an identity in
-`TENSORFOLD_IDENTITIES` gets the abliterated model's reply from the stock weights, in the same decode round; `SERVED_NAME` stays the stock model, byte
-for byte. `ABLIT=2` lists `SERVED_NAME-abliterated`. It downloads nothing that `ABLIT=1` doesn't: `prepare.sh` recovers its 246,192-byte directions file
-from the same overlay's sidecar with `tools/ablate_from_overlay.py`, and `prepare.sh` and `start.sh` check it against `ABLIT_DIRECTIONS_SHA256`. After its smoke test, `start.sh` runs
-`tools/verify_ablate.py` on the stock id and each identity. `ABLIT=0` and `ABLIT=1` are unchanged. Measured on a Spark: see the README's [ABLIT=2](README.md#ablit2-stock-and-abliterated-from-one-server).
-Tests: `tools/test_ablit2_config.py` (offline), `tools/verify_ablate.py` (live), the engine's identity tests.
+Patches `0014` to `0016`, by [Loke-60000](https://github.com/Loke-60000) in
+[#87](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/pull/87). A request whose `model` names an identity in
+`TENSORFOLD_IDENTITIES` gets the abliterated model's reply from the stock weights, in the same decode round, and `SERVED_NAME` stays the stock
+model byte for byte. `ABLIT=2` lists `SERVED_NAME-abliterated` and downloads nothing that `ABLIT=1` doesn't, because `prepare.sh` recovers its
+246,192-byte directions file from the same overlay's sidecar with `tools/ablate_from_overlay.py`. `prepare.sh` and `start.sh` check that file
+against `ABLIT_DIRECTIONS_SHA256`, and `start.sh` runs `tools/verify_ablate.py` after its smoke test. `ABLIT=0` and `ABLIT=1` are unchanged.
+On a Spark, stock replies under `ABLIT=2` are byte-identical to `ABLIT=0` on `exact.py` and `--pad 3000` (12 of 12, and 12 of 12 again with
+`TF_FLASHNEXT_MOE_B16=1`), stock prefill from 6k to 100k tokens is within 3.4% and greedy decode is 54.3 against 54.6 tok/s, and `toolcheck.py`,
+`visioncheck.py`, `prompt_reuse.py 30000`, a 199,730-token needle and `context_boundary.py --context 262144` pass on both models.
+Tests: `tools/test_ablit2_config.py` (offline) and `tools/verify_ablate.py` (live).
 
 **2026-11-30: patch 0013: opt-in bf16 MoE slots (`TF_FLASHNEXT_MOE_B16=1`, default off).**
 The prompt passes' MoE down kernels write every expert's fp32 output row (315 MB a 3,072-row layer) and the hyper-connection

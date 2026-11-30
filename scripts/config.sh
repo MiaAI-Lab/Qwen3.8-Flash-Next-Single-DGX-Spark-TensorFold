@@ -45,11 +45,11 @@ MODEL_REVISION="${MODEL_REVISION:-}"
 # export HF_TOKEN or `hf auth login` with that account. It only fits the nvfp4 checkpoint at the revision it was made from. The model has had safety
 # refusals removed. Its author's own checks (refusal32 32/32) ran on the vLLM/TensorFold recipe, not on this build: validate it here (tools/exact.py,
 # tools/needle.py) before relying on it.
-# ABLIT=2 serves the same house-qsa abliteration per request instead (patches 0014 to 0016, docs/ablation.md): the stock model as SERVED_NAME,
-# unchanged, and the abliterated one as SERVED_NAME-abliterated, both from the stock weights. It downloads nothing new: prepare.sh recovers its
-# directions file (246,192 bytes) from the same overlay revision as ABLIT=1 (so the same HF token) with tools/ablate_from_overlay.py, inside the
-# image, and prepare.sh and start.sh check it against ABLIT_DIRECTIONS_SHA256. start.sh checks each identity with tools/verify_ablate.py after
-# its smoke test. A TENSORFOLD_IDENTITIES of your own takes precedence.
+# ABLIT=2 serves the same house-qsa abliteration per request instead (patches 0014 to 0016, see docs/ablation.md). The stock model stays
+# SERVED_NAME, unchanged, and the abliterated one is SERVED_NAME-abliterated, both from the stock weights. It downloads nothing new, because
+# prepare.sh recovers its 246,192-byte directions file from the same overlay revision as ABLIT=1 (so the same HF token) with
+# tools/ablate_from_overlay.py inside the image, and prepare.sh and start.sh check it against ABLIT_DIRECTIONS_SHA256. start.sh checks each
+# identity with tools/verify_ablate.py after its smoke test. A TENSORFOLD_IDENTITIES of your own takes precedence.
 ABLIT="${ABLIT:-0}"
 [[ "$ABLIT" =~ ^[012]$ ]] || { echo "ABLIT must be 0, 1 or 2, not $ABLIT" >&2; exit 1; }
 ABLIT_DIRECTIONS_SHA256="${ABLIT_DIRECTIONS_SHA256:-f5941a3b085e340c4e3bb94319b7a76367fe0130e24f30a2013d9767a75978dc}"
