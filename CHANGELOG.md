@@ -9,10 +9,10 @@ Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:
 Patches `0014` to `0016` ([Loke-60000](https://github.com/Loke-60000),
 [#87](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/pull/87)): a request whose `model` names an identity in
 `TENSORFOLD_IDENTITIES` gets the abliterated model's reply from the stock weights, in the same decode round; `SERVED_NAME` stays the stock model, byte
-for byte. `ABLIT=2` lists `SERVED_NAME-abliterated` with a 246,192-byte directions file, recorded like the other downloads (`ABLIT_DIRECTIONS_ID`,
-`_REVISION`, `_FILE`, `_SHA256`; `prepare.sh` and `start.sh` check the SHA-256, `prepared_state` records all four). After its smoke test, `start.sh` runs
+for byte. `ABLIT=2` lists `SERVED_NAME-abliterated`. It downloads nothing that `ABLIT=1` doesn't: `prepare.sh` recovers its 246,192-byte directions file
+from the same overlay's sidecar with `tools/ablate_from_overlay.py`, and `prepare.sh` and `start.sh` check it against `ABLIT_DIRECTIONS_SHA256`. After its smoke test, `start.sh` runs
 `tools/verify_ablate.py` on the stock id and each identity. `ABLIT=0` and `ABLIT=1` are unchanged. Measured on a Spark: see the README's [ABLIT=2](README.md#ablit2-stock-and-abliterated-from-one-server).
-Tests: `tools/test_identities_hf.py` (offline), `tools/verify_ablate.py` (live), the engine's identity and gate tests.
+Tests: `tools/test_ablit2_config.py` (offline), `tools/verify_ablate.py` (live), the engine's identity tests.
 
 **2026-11-30: patch 0013: opt-in bf16 MoE slots (`TF_FLASHNEXT_MOE_B16=1`, default off).**
 The prompt passes' MoE down kernels write every expert's fp32 output row (315 MB a 3,072-row layer) and the hyper-connection

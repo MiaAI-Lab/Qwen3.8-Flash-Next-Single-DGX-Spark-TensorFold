@@ -18,7 +18,7 @@
 #            VIDEO (0|1, video parts; puts the image's libtfvideo.so, FFmpeg 9.0.2, on the loader's path)
 #   ablit    ABLIT=1 serves NVIDIA's FP4 with the Keys house-qsa abliteration overlay (gated; needs an HF token); 0 is stock (default);
 #            2 serves stock as SERVED_NAME and the same abliteration as SERVED_NAME-abliterated, per request (checked with
-#            tools/verify_ablate.py after the smoke test); ABLIT_DIRECTIONS_* pin its file
+#            tools/verify_ablate.py after the smoke test); its directions file comes from the same overlay (same HF token)
 #   image    IMAGE, TF_REPO, TF_REF, ZIG_VERSION, BASE_IMAGE, GHCR_IMAGE, CONTAINER_NAME
 #   setup    PREPARE (auto | 1 | 0), PULL, FOREGROUND=1, WAIT_TIMEOUT, DRY_RUN=1, MEM_NEED_GIB, MEM_CHECK=0
 #   engine   every TENSORFOLD_* and TF_FLASHNEXT_* variable goes into the container
@@ -178,9 +178,8 @@ if (( PARALLEL * full + WEIGHTS_GIB + TENSORFOLD_MEMORY_RESERVE_GIB > 121 )); th
   warn "$PARALLEL full windows are ~$((PARALLEL * full)) GiB of $KV_DTYPE cache beside ~$WEIGHTS_GIB GiB of weights: the engine keeps $TENSORFOLD_MEMORY_RESERVE_GIB GiB free and refuses a request that would not fit"
 fi
 
-if [[ -n "$(hf_identities)" ]]; then
-  if resolved=$(identities_resolved); then export TENSORFOLD_IDENTITIES="$resolved"
-  else missing "TENSORFOLD_IDENTITIES names a Hugging Face file that is not ready (above): $why download and check it"; fi
+if [[ "$ABLIT" == 2 && "$(sha256sum < "$HF_CACHE/$ABLIT_DIRECTIONS_SUB" 2>/dev/null | cut -d' ' -f1)" != "$ABLIT_DIRECTIONS_SHA256" ]]; then
+  missing "ABLIT=2: $HF_CACHE/$ABLIT_DIRECTIONS_SUB is missing or not SHA-256 ${ABLIT_DIRECTIONS_SHA256:0:12}...: $why recover it"
 fi
 ENV_ARGS=(-e HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}")
 while IFS='=' read -r name _; do

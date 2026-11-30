@@ -228,9 +228,10 @@ checks in this repository compare a build against itself, not `ABLIT=1` against 
 
 `ABLIT=2` serves both models at once from the stock checkpoint: the stock model as `SERVED_NAME`, unchanged, and the same house-qsa
 abliteration as `SERVED_NAME-abliterated`, picked per request by the `model` a request names (patches `0014` to `0016`; how it works,
-its settings and its directions files are in [docs/ablation.md](docs/ablation.md)). Instead of the overlay's sidecar it downloads a
-246,192-byte directions file, recorded in `scripts/config.sh` the way the other downloads are (`ABLIT_DIRECTIONS_ID`, `_REVISION`, `_FILE`
-and `_SHA256`), and `prepare.sh` and `start.sh` check it against that SHA-256. After its smoke test, `start.sh` runs `tools/verify_ablate.py` on
+its settings and its directions files are in [docs/ablation.md](docs/ablation.md)). It downloads nothing that `ABLIT=1` doesn't: `prepare.sh`
+fetches the same gated overlay at the same revision (so it needs the same `HF_TOKEN`), recovers a 246,192-byte directions file from its sidecar
+with `tools/ablate_from_overlay.py` inside the image (about 4 minutes on the CPU, once), and `prepare.sh` and `start.sh` check that file against
+`ABLIT_DIRECTIONS_SHA256`. After its smoke test, `start.sh` runs `tools/verify_ablate.py` on
 the stock id and each identity.
 
 ```bash
@@ -354,7 +355,7 @@ the docker command and changes nothing.
 3. The checkpoint, at the pinned revision.
 4. A check that it is a `qwen4_exp` ModelOpt NVFP4 checkpoint and every shard present.
 5. With `ABLIT=1` only: the overlay's sidecar from Hugging Face, and the checkpoint folder with it grafted in ([ABLIT](#ablit-opt-in)).
-6. `hf:` entries in `TENSORFOLD_IDENTITIES` (`ABLIT=2` sets one): their directions files, checked against their pinned SHA-256.
+6. With `ABLIT=2` only: the same sidecar and its lambdas, and the directions file recovered from them, checked against `ABLIT_DIRECTIONS_SHA256`.
 
 ```bash
 scripts/prepare.sh
@@ -496,7 +497,7 @@ Every setting lives in [`scripts/config.sh`](scripts/config.sh). Override it fro
 | `CHECKPOINT` | `nvfp4` | `nvfp4` serves `nvidia/Qwen3.8-Flash-Next-FP4-Local`. `int4` is not supported on this branch. `MODEL_ID` / `MODEL_REVISION` override the model |
 | `MODEL_REVISION` | `b9ce18a6…` | the checkpoint commit this recipe serves |
 | `ABLIT` | `0` | `1` serves the checkpoint with drowzeys's Keys house-qsa abliteration overlay ([above](#ablit-opt-in)); gated, needs `HF_TOKEN`. `2` serves the stock model and the same abliteration as `SERVED_NAME-abliterated`, per request ([above](#ablit2-stock-and-abliterated-from-one-server)). Only with `CHECKPOINT=nvfp4` at the pinned revision |
-| `ABLIT_DIRECTIONS_REVISION` / `ABLIT_DIRECTIONS_SHA256` | `5983c8cc…` / `f5941a3b…` | `ABLIT=2`'s directions file, `house-qsa.safetensors` in `Loke-60000/Qwen3.8-Flash-Next-FP4-Local-house-qsa-directions`: the commit it is downloaded at and the SHA-256 `prepare.sh` and `start.sh` check |
+| `ABLIT_DIRECTIONS_SHA256` | `f5941a3b…` | the SHA-256 of `ABLIT=2`'s directions file, recovered from the `ABLIT=1` overlay's sidecar; `prepare.sh` and `start.sh` check it |
 
 KV is fp8 (or bf16). The NVIDIA checkpoint's NVFP4 n-gram table (26.8 GiB) is read from disk by the host
 (`TF_FLASHNEXT_GATHER_READ=pread` by default, with read-ahead of the next prompt chunk; `TF_FLASHNEXT_WARM_AHEAD=0` turns that off).

@@ -18,10 +18,10 @@ A baked checkpoint requantises the edited weights, so it is close to, not bit-eq
 
 | Setting | Meaning |
 |---|---|
-| `TENSORFOLD_IDENTITIES` | `id=path` entries separated by commas (at most 32): the model id a request names and its directions file, either a path inside the container or `hf:owner/repo/file[@revision][:sha256:HEX]` on Hugging Face. `/v1/models` lists every id |
+| `TENSORFOLD_IDENTITIES` | `id=path` entries separated by commas (at most 32): the model id a request names and its directions file, a path inside the container. `/v1/models` lists every id |
 | `TENSORFOLD_ABLATE`, `TENSORFOLD_ABLATE_MODEL` | one identity the short way (the file, the model id); read only while `TENSORFOLD_IDENTITIES` is unset |
 | `TENSORFOLD_ABLATE_SCALE` | multiplies every identity's strengths (default 1), for tuning runs |
-| `ABLIT=2`, `ABLIT_DIRECTIONS_*` | the house-qsa identity in one switch (below) |
+| `ABLIT=2`, `ABLIT_DIRECTIONS_SHA256` | the house-qsa identity in one switch (below) |
 
 `start.sh` passes every `TENSORFOLD_*` variable into the container and mounts the Hugging Face cache at
 `/root/.cache/huggingface`, so a file under `~/.cache/huggingface/ablate/` needs no extra mount:
@@ -29,12 +29,6 @@ A baked checkpoint requantises the edited weights, so it is close to, not bit-eq
 ```bash
 TENSORFOLD_IDENTITIES="Qwen3.8-Flash-Next-abliterated=/root/.cache/huggingface/ablate/abliterated.safetensors" ./start.sh
 ```
-
-A file on Hugging Face is downloaded by `scripts/prepare.sh` into the same cache, like the checkpoint, and `start.sh`
-gives the engine its path. A gated repo needs its terms accepted by the account of `HF_TOKEN` (or `hf auth login`).
-Pin the file with `@<commit>` and `:sha256:<its SHA-256>`: `prepare.sh` checks the download against it and `start.sh`
-checks it again at every start, and either stops on a mismatch. An entry without a pin is served, and `prepare.sh` prints
-the file's SHA-256 so you can add one.
 
 The engine logs one `identity i id: ...` line each at load; a file that fails its checks stops the load with the reason.
 
@@ -47,12 +41,12 @@ The engine logs one `identity i id: ...` line each at load; a file that fails it
 ABLIT=2 ./start.sh restart
 ```
 
-The directions file is recorded in `scripts/config.sh` like the other pinned downloads: `ABLIT_DIRECTIONS_FILE`
-`house-qsa.safetensors` in `ABLIT_DIRECTIONS_ID` `Loke-60000/Qwen3.8-Flash-Next-FP4-Local-house-qsa-directions`, at
-`ABLIT_DIRECTIONS_REVISION` `5983c8cc`, 246,192 bytes, `ABLIT_DIRECTIONS_SHA256`
-`f5941a3b085e340c4e3bb94319b7a76367fe0130e24f30a2013d9767a75978dc`; `prepared_state` records all four. It is the per-layer file
-`tools/ablate_from_overlay.py` recovers from the overlay's sidecar (`fp4-local/house-qsa-oproj-mxfp8-L3-47.safetensors`
-at `c44f5b92`) and its `HOUSE_QSA_MXFP8.json`; you can write your own the same way (below) and list it in
+It downloads nothing that `ABLIT=1` doesn't. `prepare.sh` fetches the overlay's sidecar (`fp4-local/house-qsa-oproj-mxfp8-L3-47.safetensors`)
+and its `HOUSE_QSA_MXFP8.json` at the pinned `ABLIT_REVISION` (`c44f5b92`; a gated repo, so the same `HF_TOKEN` as `ABLIT=1`), and
+recovers the per-layer directions file from them with `tools/ablate_from_overlay.py`, inside the image with no network: 246,192 bytes
+under `HF_CACHE/tensorfold-qwen38/`, about 4 minutes on the CPU, once. The result is the same bytes every run, so `prepare.sh` and
+`start.sh` check it against `ABLIT_DIRECTIONS_SHA256` (`f5941a3b085e340c4e3bb94319b7a76367fe0130e24f30a2013d9767a75978dc`) and
+stop on a mismatch; `prepared_state` records it. You can write your own the same way (below) and list it in
 `TENSORFOLD_IDENTITIES` yourself, which takes precedence. Like the overlay, it fits only
 `nvidia/Qwen3.8-Flash-Next-FP4-Local` at `b9ce18a6`. Don't list identities with `ABLIT=1`: then every request, the stock
 id included, already runs on the overlay's abliterated weights.
@@ -106,5 +100,5 @@ docker run --rm -v ~/.cache/huggingface:/root/.cache/huggingface -v "$PWD":/w nv
 and `SERVED_NAME-abliterated`): the second pass resumes that id's own kept state and its greedy reply matches the cold one.
 Set `API_KEY` for a keyed server. `start.sh` runs it after its smoke test whenever identities are listed (and the window
 holds its ~12k-token prompt), on the stock id and every identity, and fails the start if it fails. `tools/exact.py` and `tools/toolcheck.py` take `MODEL=SERVED_NAME-abliterated` to run
-on the identity. Offline, `tools/test_identities_hf.py` covers the `hf:` entries and their SHA-256 pin; the engine side is `zig/src/core/lane_host_identity_test.zig`.
+on the identity. Offline, `tools/test_ablit2_config.py` covers what `ABLIT=2` sets in `scripts/config.sh`; the engine side is `zig/src/core/lane_host_identity_test.zig`.
 What has been run on a Spark is listed in the README, under [ABLIT=2](../README.md#ablit2-stock-and-abliterated-from-one-server).

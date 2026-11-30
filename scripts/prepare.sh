@@ -8,7 +8,7 @@
 #   3. the checkpoint in the Hugging Face cache (~96 GiB for the NVIDIA FP4 default, ~122 GiB for CHECKPOINT=int4), at its pinned revision
 #   4. verify it: every shard its index names is there, and it is a checkpoint format this engine serves (ModelOpt NVFP4 or GPTQ int4)
 #   5. ABLIT=1 only: the Keys overlay's sidecar (~190 MB, gated) and the checkpoint folder with it grafted in (scripts/ablit_view.py)
-#   6. hf: entries in TENSORFOLD_IDENTITIES (ABLIT=2 sets one): their directions files (KB to MB), checked against a pinned SHA-256
+#   6. ABLIT=2 only: the same sidecar and its lambdas, and the directions file recovered from them (tools/ablate_from_overlay.py, in the image)
 # ./start.sh runs this by itself when needed. Safe to re-run: every step skips work that is already done.
 # Pass --rebuild to rebuild the image from scratch.
 set -euo pipefail
@@ -286,8 +286,8 @@ snap="$dir/snapshots/$rev"
 info=$(python3 -I -c "$CHECK_PY" "$snap" 2>&1) || die "the checkpoint at $snap is not ready: $info"
 log "Checkpoint OK: $info"
 
-if [[ "$ABLIT" == 1 ]]; then
-  warn "ABLIT=1: $ABLIT_ID is gated and its model has had safety refusals removed. Accept its terms at" \
+if [[ "$ABLIT" != 0 ]]; then
+  warn "ABLIT=$ABLIT: $ABLIT_ID is gated and its model has had safety refusals removed. Accept its terms at" \
        "https://huggingface.co/$ABLIT_ID while logged in, with a read token for that account: export HF_TOKEN=hf_... or hf auth login."
   side_snap="$(ablit_cache_dir)/snapshots/$ABLIT_REVISION"
   log "Downloading the overlay's sidecar ($ABLIT_SIDECAR, ~190 MB) from $ABLIT_ID @ ${ABLIT_REVISION:0:8}"
@@ -296,28 +296,32 @@ if [[ "$ABLIT" == 1 ]]; then
     warn "$ABLIT_ID: could not reach Hugging Face; using the sidecar already here (${ABLIT_REVISION:0:8})"
   fi
   [[ -s "$side_snap/$ABLIT_SIDECAR" ]] || die "$ABLIT_ID: no sidecar at $side_snap/$ABLIT_SIDECAR after the download"
+fi
+if [[ "$ABLIT" == 1 ]]; then
   python3 -I scripts/ablit_view.py "$snap" "$side_snap/$ABLIT_SIDECAR" "$HF_CACHE/$ABLIT_VIEW_SUB" || die "could not build the ABLIT=1 checkpoint folder"
   info=$(python3 -I -c "$CHECK_PY" "$HF_CACHE/$ABLIT_VIEW_SUB" 2>&1) || die "the checkpoint at $HF_CACHE/$ABLIT_VIEW_SUB is not ready: $info"
   log "ABLIT=1 checkpoint OK ($ABLIT_VIEW_SUB): $info"
 fi
 
-[[ "$ABLIT" != 2 ]] || warn "ABLIT=2 serves $SERVED_NAME-abliterated beside $SERVED_NAME: a model whose safety refusals have been removed."
-while read -r repo rev path sha; do
-  [[ -n "$repo" ]] || continue
-  problem=$(hf_ref_problem "$repo" "$rev" "$path" "$sha")
-  [[ -z "$problem" ]] || die "TENSORFOLD_IDENTITIES: $problem"
-  log "Downloading the identity file $path from $repo @ $rev"
-  if ! download "$repo" "$rev" "$path"; then
-    [[ -s "$(hf_file "$repo" "$rev" "$path")" ]] || die "$repo: the download of $path failed (a gated repo needs its terms accepted by the account of HF_TOKEN)"
-    warn "$repo: could not reach Hugging Face; using the $path already here"
+if [[ "$ABLIT" == 2 ]]; then
+  warn "ABLIT=2 serves $SERVED_NAME-abliterated beside $SERVED_NAME: a model whose safety refusals have been removed."
+  if ! download "$ABLIT_ID" "$ABLIT_REVISION" "$ABLIT_LAMBDAS"; then
+    [[ -s "$side_snap/$ABLIT_LAMBDAS" ]] || die "$ABLIT_ID: the download of $ABLIT_LAMBDAS failed"
   fi
-  problem=$(hf_file_problem "$repo" "$rev" "$path" "$sha")
-  [[ -z "$problem" ]] || die "TENSORFOLD_IDENTITIES: $problem"
-  if [[ "$sha" == - ]]; then
-    warn "$repo/$path is not pinned: its SHA-256 is $(sha256sum < "$(hf_file "$repo" "$rev" "$path")" | cut -d' ' -f1); add :sha256:<that> to the entry to pin it"
-  else
-    log "Identity file OK: $path, SHA-256 ${sha:0:12}..."
+  out="$HF_CACHE/$ABLIT_DIRECTIONS_SUB"
+  if [[ "$(sha256sum < "$out" 2>/dev/null | cut -d' ' -f1)" != "$ABLIT_DIRECTIONS_SHA256" ]]; then
+    log "Recovering ABLIT=2's directions file from the sidecar (tools/ablate_from_overlay.py in the image, about 4 minutes on the CPU)"
+    mkdir -p "$(dirname "$out")"
+    side_in="/hf/${side_snap#"$HF_CACHE/"}"
+    docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp --entrypoint python3 \
+      -v "$HF_CACHE":/hf -v "$PWD/tools":/tools:ro "$IMAGE" -I /tools/ablate_from_overlay.py \
+      "/hf/$(model_sub)" "$side_in/$ABLIT_SIDECAR" "$side_in/$ABLIT_LAMBDAS" "/hf/$ABLIT_DIRECTIONS_SUB.tmp" ||
+      die "could not recover ABLIT=2's directions file"
+    mv -f "$out.tmp" "$out"
   fi
-done < <(hf_identities)
+  got=$(sha256sum < "$out" | cut -d' ' -f1)
+  [[ "$got" == "$ABLIT_DIRECTIONS_SHA256" ]] || die "ABLIT=2: $out has SHA-256 $got, not $ABLIT_DIRECTIONS_SHA256"
+  log "ABLIT=2 directions file OK: SHA-256 ${got:0:12}..."
+fi
 prepared_state > "$PREPARED_MARKER"
 log "Done. Start the server with ./start.sh (port $PORT)."
