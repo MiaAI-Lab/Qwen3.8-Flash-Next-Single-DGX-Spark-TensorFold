@@ -1,9 +1,20 @@
 # Changelog
 
 Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:v1.2.7-93a2e93`, built by
-`scripts/prepare.sh` from TensorFold v1.2.7 (`93a2e93e`) plus `patches/` (0001 to 0012).
+`scripts/prepare.sh` from TensorFold v1.2.7 (`93a2e93e`) plus `patches/` (0001 to 0013).
 
 ## Unreleased
+
+**2026-11-30: patch 0013: opt-in bf16 MoE slots (`TF_FLASHNEXT_MOE_B16=1`, default off).**
+The prompt passes' MoE down kernels write every expert's fp32 output row (315 MB a 3,072-row layer) and the hyper-connection
+write-back reads them again. With the switch on, passes of 256 rows or more store those rows in bf16 (the NVFP4 down tile's plain bf16
+epilogue, the shared expert's MXFP8 down through the strided bf16 launch, `fn_hc_writeback_*_b16`); smaller passes keep fp32 rows and the
+write-back rounds each slot to bf16 as it reads it, so a row's bits do not depend on the pass it lands in and `exact.py`, `--pad 3000`
+self-consistency (drafts, concurrency) hold. Prefill on fresh prompts, same binary, switch off then on: 16k 2,288 to 2,373 tok/s (+3.7%, five
+seeds each), 4k 2,265 to 2,367 (+4.5%), 64k 2,214 to 2,310 (+4.3%), and on top of `PROMPT_FP4_TC=1` 2,465 to 2,551 (+3.5%); decode untouched.
+Not bit-exact (slot rounding in every pass): 3 of 6 `exact.py` replies and 5 of 8 4k/16k greedy replies differ in wording from the exact
+path (every needle right, the four 76k replies identical), `toolcheck.py` 3/3. Default off. Measured and not built (plan 2 section 6): the FP8
+block-scaled mma prompt GEMM (item 7; peak 175 TFLOP/s measured, the current prompt tile already runs at 76 of the bf16 peak's 87).
 
 **2026-11-30: patch 0012: n-gram read-ahead off the prefill driver thread (`TF_FLASHNEXT_WARM_ASYNC`, default on), `TF_FLASHNEXT_TABLE_WARM` default on, `CHUNK_SOLO` documented (wave 8).**
 The page cache cannot hold the 26.8 GiB n-gram table (only 15% of it was resident), and the prompt path hinted the next chunk's rows

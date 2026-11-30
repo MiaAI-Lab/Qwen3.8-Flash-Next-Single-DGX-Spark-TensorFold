@@ -177,6 +177,13 @@ export TF_FLASHNEXT_TABLE_WARM="${TF_FLASHNEXT_TABLE_WARM:-1}"
 # at 16k and +3.5% at 4k tokens, but its scratch takes 2.6 GiB of the 4.4 GiB prompt cache (1.2 GiB left) and a request that arrives during a
 # lone prefill waits up to one 8,192-row pass (about 3.7 s) for its first token. Unset keeps the production behaviour.
 [[ -z "${TF_FLASHNEXT_CHUNK_SOLO:-}" ]] || export TF_FLASHNEXT_CHUNK_SOLO
+# Opt-in (patch 0013): =1 stores the MoE slots (each routed expert's output row and the shared expert's) in bf16 in passes of 256 rows or
+# more: the NVFP4 down tile and the MXFP8 shared down write half the bytes and the hyper-connection write-back reads half. Smaller passes
+# keep fp32 rows and the write-back rounds each slot to bf16 as it reads it, so a row's bits still do not depend on the pass it lands in
+# (replies stay independent of drafting, chunking and batching). +3.7% prefill at 16k tokens (+4.5% at 4k, +4.3% at 64k; +3.5% on top of
+# PROMPT_FP4_TC=1), decode untouched. It changes the numbers (every pass rounds the slots), so replies differ from the exact path's
+# in wording after a few dozen tokens; 0 keeps the exact bits.
+export TF_FLASHNEXT_MOE_B16="${TF_FLASHNEXT_MOE_B16:-0}"
 # The draft chain stops on the running product of its draft probabilities: keep draft j while p1*...*pj >= 0.4 (v1.2.7's default
 # TF_FLASHNEXT_CONFIDENCE, the rule patch 0017 restored). Beside other open streams v1.2.7 switches greedy chains to a 0.6 floor a
 # draft; TF_FLASHNEXT_SHARED_DRAFTS=0 keeps the product rule there too, as patch 0017 did up to 5 streams. Only draft rows change.

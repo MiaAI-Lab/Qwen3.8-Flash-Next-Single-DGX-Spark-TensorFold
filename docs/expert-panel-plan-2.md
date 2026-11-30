@@ -118,3 +118,25 @@ See 6.1: acceptance moves 2.2% in yield between bf16 and affine4 drafts, over th
 ### 6.7 Item 6: `CHUNK_SOLO=8192`, documented opt-in
 
 Exact (hashes and long replies identical) and +3.5% to +4.5% prefill, but memory and latency costs (6.1). A server with `--parallel 1` already takes 8,192-row passes by default. Left unset in `config.sh`; `TF_FLASHNEXT_CHUNK_SOLO=8192 ./start.sh restart` turns it on.
+
+### 6.8 Item 7: not built (probe passes, build is out of an unattended run's reach)
+
+The FP8 peak probe passes (175 TFLOP/s). From the phase 0 trace of the 16k prefill (`w4d1m0_pre16k.sqlite`) the current prompt tile (`tf_qmmf_prompt_mx_bf16`, GDN `in_proj` N=16,512, K=2,560, 3,072 rows = 260 GFLOP in 3.39 ms) already runs at **76 TFLOP/s, 88% of the 87 TFLOP/s bf16 mma peak**, so the headroom is the 2.0x of the instruction, on the dense MXFP8 kernels' 1.4-1.5 s of a 7.6 s pass at most (`prompt_mx_bf16` 978 ms, `prompt_mx_f32` 395 ms, shared 69 ms, part of `qmmf_kernel` 732 ms): a bound of about +10% before the pieces the plan itself lists: a row-quantization kernel (activations to e4m3 + ue8m0, W8A8, a second numerics change), weights that the engine keeps in its own bf16-fragment packing and would need a second copy in the m16n8k32 layout (a few GB out of the 25.8 GiB left for streams and the prompt cache), and a kernel that must reach 103 TFLOP/s (59% of the FP8 peak, 1.35x the current tile) on 3,072 x 2,560 x 16,512 and run at every pass size. A first kernel prototype alone is more than a day of tuning; the go/kill measurement is not available cheaply, so nothing was built and nothing is claimed. It remains the largest untried prefill item.
+
+### 6.9 Item 8: shipped as opt-in, patch 0013 (`TF_FLASHNEXT_MOE_B16=1`, default off)
+
+What it changes: `tf_nvfp4_tile_down_b16` (the existing down tile with epilogue 3, a plain bf16 store), the MXFP8 shared down's bf16 launches (`tf_qmmf_shared*_mx_b16`, the strided body with `F32=false`), and `fn_hc_writeback_moe_b16` / `fn_hc_writeback_norm_moe_b16` read bf16 slot rows. Passes of 256 rows or more with the W4A16 down tile (`PROMPT_EXPERT_TILE=2`), one rank, an MXFP8 shared down that the strided launch takes, no pockets and nothing kept use bf16 rows; every other pass (decode, verify windows, short passes, the MTP head's block-FP8 experts, `PROMPT_FP4_TC=2`) keeps fp32 rows and its write-back kernels round each slot to bf16 as they read it (`fn_hc_writeback_*_r`), which is the value a bf16 row holds (both stores round to nearest even from the same fp32 sum). The first version used bf16 rows only for 256-row passes and failed `exact.py --pad 3000` (a reply resumed from the prompt cache differs from one prefilled whole, because the two took different slot precisions): that is why every pass rounds. The switch joins the prompt-cache policy key.
+
+Prefill on fresh prompts, same binary (`tf-c2`), a fresh server per arm, a discarded warm-up request first:
+
+| Workload | Switch off | `TF_FLASHNEXT_MOE_B16=1` | Gain |
+| --- | --- | --- | ---: |
+| 16k, seeds 201-205 / 211-215 | 2,268 / 2,292 / 2,298 / 2,283 / 2,297 | 2,367 / 2,371 / 2,384 / 2,389 / 2,353 | **+3.7%** (means 2,288 to 2,373, 7.0 s to 6.74 s) |
+| 4k, seeds 301-303 / 311-313 | 2,275 / 2,266 / 2,255 | 2,389 / 2,389 / 2,324 | +4.5% |
+| 64k, seeds 451-452 / 461-462 | 2,190 / 2,237 | 2,285 / 2,334 | +4.3% |
+| 16k with `PROMPT_FP4_TC=1`, seeds 410-414 / 420-424 | 2,430 / 2,420 / 2,481 / 2,495 / 2,497 | 2,536 / 2,580 / 2,512 / 2,516 / 2,611 | +3.5% |
+| Decode (steady state, fixed prompts) | dec1 58.1-59.1, dec5 219.6-224.1 | dec1 59.3-60.6, dec5 228.1-231.7 | not like-for-like (different replies, different draft acceptance); no decode kernel changed except the write-back's round on read |
+
+Go line (plan): +3% at 16k and 250 ms saved: met (260 ms) with `FP4_TC` off, 3.5% with it on. (A first build that applied bf16 rows only to a subset of passes measured +2.5% at 16k with FP4_TC off and +4.7% with it on; the final build engages every 256-row pass.)
+
+Drift gate (switch on, dev binary): `exact.py` PASS (draft and concurrency self-consistency), `exact.py --pad 3000` PASS, `toolcheck.py` 3/3. Against the exact path: 3 of the 6 `exact.py` hashes differ (prompts 1, 3, 4: the rounding applies to decode too, so even short prompts leave the exact path), `q.py` 4k/16k greedy replies 3 of 8 identical (docs4k-sum diverges at word 13 of 92, docs4k-q 26/90, docs16k-sum 13/94, code4k 65/91, code16k 6/53; docs16k-q, both needles identical, every needle right), `q64.py` 76k replies 4 of 4 identical. Divergences are one-token near-ties flipping, as in waves 6 and 7, but earlier and more often than those two (the rounding touches every token step of every layer, not only prompts). Default off for that reason: the image keeps its hashes.
