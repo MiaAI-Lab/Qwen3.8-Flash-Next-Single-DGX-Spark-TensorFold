@@ -1,9 +1,205 @@
 # Changelog
 
-Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:zig-db28187`, built by
-`scripts/prepare.sh` from TensorFold `db281878` plus `patches/`.
+Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:v1.2.7-93a2e93`, built by
+`scripts/prepare.sh` from TensorFold v1.2.7 (`93a2e93e`) plus `patches/` (0001 to 0014).
 
 ## Unreleased
+
+**Patch 0014 adds optional Flash Next CUDA MTP draft vocabularies.** `DRAFT_VOCAB=nl` selects the bundled
+84,767-ID Dutch list, `DRAFT_VOCAB=/path/to/ids.txt` mounts a custom list read-only, and the default uses the embedded IDs.
+
+**2026-11-30: patch 0013: opt-in bf16 MoE slots (`TF_FLASHNEXT_MOE_B16=1`, default off).**
+The prompt passes' MoE down kernels write every expert's fp32 output row (315 MB a 3,072-row layer) and the hyper-connection
+write-back reads them again. With the switch on, passes of 256 rows or more store those rows in bf16 (the NVFP4 down tile's plain bf16
+epilogue, the shared expert's MXFP8 down through the strided bf16 launch, `fn_hc_writeback_*_b16`); smaller passes keep fp32 rows and the
+write-back rounds each slot to bf16 as it reads it, so a row's bits do not depend on the pass it lands in and `exact.py`, `--pad 3000`
+self-consistency (drafts, concurrency) hold. Prefill on fresh prompts, same binary, switch off then on: 16k 2,288 to 2,373 tok/s (+3.7%, five
+seeds each), 4k 2,265 to 2,367 (+4.5%), 64k 2,214 to 2,310 (+4.3%), and on top of `PROMPT_FP4_TC=1` 2,465 to 2,551 (+3.5%); decode untouched.
+Not bit-exact (slot rounding in every pass): 3 of 6 `exact.py` replies and 5 of 8 4k/16k greedy replies differ in wording from the exact
+path (every needle right, the four 76k replies identical), `toolcheck.py` 3/3. Default off. Measured and not built (plan 2 section 6): the FP8
+block-scaled mma prompt GEMM (item 7; peak 175 TFLOP/s measured, the current prompt tile already runs at 76 of the bf16 peak's 87).
+
+**2026-11-30: patch 0012: n-gram read-ahead off the prefill driver thread (`TF_FLASHNEXT_WARM_ASYNC`, default on), `TF_FLASHNEXT_TABLE_WARM` default on, `CHUNK_SOLO` documented (wave 8).**
+The page cache cannot hold the 26.8 GiB n-gram table (only 15% of it was resident), and the prompt path hinted the next chunk's rows
+with one synchronous `posix_fadvise` per row before launching the current chunk (a 120-160 ms host gap a full chunk). Patch 0012 runs those
+hints on a helper thread joined at the end of the step: prefill on fresh prompts, same binary, switch off then on, 16k tokens
+2,071/2,118/2,101/2,135 to 2,192/2,218/2,257/2,262 tok/s (+6.0%), 4k tokens 2,169/2,163/2,113 to 2,184/2,191 (+2%). Bit-exact (it is file hints):
+`exact.py`, `exact.py --pad 3000` hashes unchanged, `toolcheck.py` 3/3. `TF_FLASHNEXT_TABLE_WARM=1` (an upstream knob, now on) reads the table
+into the page cache after load: with it the first-run penalty of a decode on unseen text drops from 6% to 2% at one stream, and prefill
+on fresh text gains another 2% (16k: 2,232 to 2,284 tok/s mean); same hashes. `TF_FLASHNEXT_CHUNK_SOLO=8192` (config only, unset by default): +4.5% prefill
+at 16k, replies identical to the 3,072-row passes, but 2.6 GiB less prompt cache. Measured and not shipped (plan 2, section 9): the decode-time
+draft-token n-gram gather (what is left after the table warm-up is under 2%), re-tiling the decode GEMVs (`TF_QMMF_HALF_BELOW` sweep flat), the sampled
+two-stage head (fallback 46% at top_k 20, not under 2%), MTP-layer 4-bit (acceptance moves 2.2%, not 1%).
+Final production container (`start.sh` defaults, patches 0001 to 0013, same image with the two switches off as "before"): `bench_streams` prefill 4k/16k/63k 1,981/2,079/2,093 to 2,160/2,260/2,222 tok/s (+9.0%/+8.7%/+6.2%); fresh-seed 16k 2,188 to 2,297 (+5.0%); decode prose 55.1/223.6 to 56.6/223.2 tok/s (1/5 streams), code 48.2/196.1 to 49.0/196.7, sampled decode 44.2/109.6 to 45.3/109.0; `exact.py` and `--pad 3000` hashes identical, `toolcheck.py` 3/3. With `MOE_B16=1`: prefill 2,252/2,372/2,326.
+
+**2026-11-29: patch 0011: opt-in chunkwise (WY) DeltaNet prefill (`TF_FLASHNEXT_GDN_WY=1`, default off).**
+The 36 DeltaNet layers' recurrence of prompt passes (128 rows or more, no prompt-cache mark inside) can run chunkwise:
+`fn_gdn_wy` takes 16-row chunks in the WY form (fp32 forward substitution and decays, the products on bf16 `mma` with fp32
+accumulation and hi/lo operands, the state in registers, producer warps a chunk ahead of the consumer warps; a CTA holds 99 KB of
+shared memory here, so 64-row chunks do not fit). It is 2.2-2.5x the sequential `fn_gdn_fused` (3,072 rows 3.60 to 1.53 ms, 16,384 rows
+19.3 to 7.9 ms) and is +5.3% to +6.6% prefill at 16k tokens and +3.4% to +7.0% at 64k (`bench_streams` 4k/16k/63k 1,969/2,097/2,105 to
+2,086/2,209/2,177 tok/s), decode untouched. Not bit-exact: against a double-precision recurrence the readout error is the existing
+kernel's bf16 rounding noise (1.0e-3 of the row rms both), 0.5 to 1.6% of the layer's bf16 outputs flip by one ulp, the state differs
+by about 1e-5 (5e-5 on near-identical keys with beta near 1). `exact.py`, `exact.py --pad 3000` and `toolcheck.py` pass with it on;
+the 76k-token needles and listing replies are identical to the exact path and 5 of 8 4k/16k greedy replies differ in wording (every
+needle right). Default off: the image keeps its hashes and replies.
+
+**2026-11-29: patch 0010: opt-in tensor-core QSA indexer scores (`TF_FLASHNEXT_QSA_TC=1`, default off); four other ideas measured and dropped.**
+`fn_qsa_scores_tc` computes the indexer's relu(q . k) head sums with bf16 `mma` and fp32 accumulation, about 3x the SIMT
+kernel (3,072 rows at position 60k: 8.4 to 2.5 ms). End to end it is +2.8% prefill at 64k tokens (2,090/2,133 to
+2,164/2,192 tok/s) and +0.8% at 16k, decode untouched. It is not bit-exact (another add order, so near-ties at the
+top-512 cut can flip): `exact.py` (also `--pad 3000`) and `toolcheck.py` pass and the 64k needle and listing replies are
+identical, but 3 of 8 4k/16k greedy replies diverge from the exact path. Default off, so the default image keeps its
+hashes. Dropped with measurements (details in [`docs/expert-panel-plan.md`](docs/expert-panel-plan.md) section 7):
+`fn_qsa_select` with three radix passes (identical selections, 4 to 25% slower), the MTP head's attention on the fused
+path (no change within noise), the shared expert on the prompt MXFP8 tile (`TF_FLASHNEXT_PROMPT_SHARED_MX=1`, +0.1 to
++0.8%). Final production container (`start.sh` defaults, patches 0001 to 0010): decode prose 55.7 and 223.6 tok/s (1 and 5
+streams), code 48.3 and 196.3, prefill about 4k/16k/63k 1,978/2,094/2,104 tok/s, i.e. the 0001-0009 numbers within run noise,
+with `exact.py` (also `--pad 3000`) hashes identical and `toolcheck.py` 3/3.
++0.8%).
+**2026-11-30: `start.sh` refuses `CHECKPOINT=int4`.**
+[issue #98](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/issues/98) by
+[simo2409](https://github.com/simo2409): TensorFold 1.2.7's Flash Next CUDA engine has no INT4 path (the README says so),
+but `start.sh` still accepted `CHECKPOINT=int4` and started a ~122 GiB download, which failed on the pinned azampatti
+revision (`14642741`, no longer on Hugging Face) and, on the re-uploaded `main` (`quant_method: gptq`), is refused by the
+engine anyway. `start.sh` now stops at once with a message. `scripts/config.sh` and `scripts/prepare.sh` are unchanged,
+so running `scripts/prepare.sh` directly with `CHECKPOINT=int4` still downloads. Test: `tools/test_int4_refused.py` (offline).
+
+**2026-11-29: patches 0006 to 0009: faster decode and prefill, same bits by default.**
+Four kernel patches on v1.2.7, each behind a switch exported in `scripts/config.sh`: `0006` fuses the hyper-connection
+up-projection and mix and writes the shared expert's down in place (`TF_FLASHNEXT_HC_UPMIX`), `0007` a two-stage exact
+verify `lm_head` (`TF_FLASHNEXT_HEAD_TWOSTAGE`), `0009` raw-fp8 prompt attention (`TF_FLASHNEXT_ATTN_RAW`); `0008` is an
+opt-in W4A4 MoE `gate_up` on `mxf4nvf4` (`TF_FLASHNEXT_PROMPT_FP4_TC=1`, default off, changes numbers). Measured on the
+production container against the 0001-0005 image (`start.sh` defaults, `--reps 1`): decode +3 to +7% (prose 52.4 to 55.8
+tok/s on one stream, 212.9 to 223.0 on five), prefill +5 to +6% (about 16k tokens 1,984 to 2,106 tok/s); with
+`FP4_TC=1` prefill +12 to +14% (2,268 tok/s). `tools/exact.py` (also `--pad 3000`) hashes are identical to the 0001-0005
+image by default; `toolcheck.py` 3/3. Method, per-patch table and the full before/after:
+[`docs/expert-panel-plan.md`](docs/expert-panel-plan.md).
+**2026-11-18: `scripts/harden.sh` (new) cuts the NGC base's unused ballast into its own image tag, opt-in.**
+[issue #77](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/issues/77) by
+[MimiTechAi](https://github.com/MimiTechAi) reported 28 CRITICAL and 628 HIGH from a scan of the image and brought a
+hardening layer. `scripts/harden.sh` takes their cuts that hold on the current image — `linux-libc-dev`, the Nsight
+profilers (dpkg packages and the copies under `/usr/local/cuda-*`), Debian's `python3-pip` and `python3-setuptools` with
+their vendored `urllib3`/`msgpack` — and their `python3-yaml` restoration, which `apt-get autoremove` otherwise takes and
+the container-side checkpoint download needs. It is a separate tag
+(`tensorfold-qwen38:<tag>-hardened-<hash>`) built over `$IMAGE`: `prepare.sh`, `start.sh`, `image_hash()` and the
+published tag are untouched, and you opt in by pointing `IMAGE` at it. Two of their steps stay off by default because
+both trade reproducibility for CVE counts: `APT_UPGRADE=1` runs the `apt-get upgrade`, and `PIP_UPGRADE="urllib3==2.8.0
+..."` installs only versions you name — the script pins no versions of its own, and the `26.07-py3` base already carries
+none of the jupyter/wandb/flash_attn ballast they purged. `pip` stays in the image (only Debian's copies go; the NGC
+`/usr/local/bin/pip` remains). No scanner is installed here, so the counts are the reporter's and unverified against
+`v1.2.7-93a2e93`; what the script guarantees instead is a gate — the tag survives only if `tensorfold-native --help` and
+`serve --help` still run, the decoders are still where the engine looks, and `yaml, requests, filelock, fsspec, packaging,
+huggingface_hub` and `hf` still import for the download path. Run here: the hardened tag built over
+`tensorfold-qwen38:v1.2.7-93a2e93` and passed that gate; the image does not shrink (whiteouts, not smaller layers).
+Test: `tools/test_harden_recipe.py` (offline).
+**2026-11-18: `VIDEO=1` (new, off by default) serves video parts; the image builds `libtfvideo` over a pinned FFmpeg.**
+The Flash Next CUDA engine had no video path: `cuda_images.zig` prepared no frames and `vision/qwen_cuda_media.zig`
+refused a video token, while the server, the sampler (`zig/src/core/qwen_vl/video.zig`, 2 frames a second, two frames a
+group) and the Triton host already had one. `patches/0005-flashnext-cuda-video.patch` is
+[chai-md](https://github.com/chai-md)'s [#90](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/pull/90)
+re-based onto v1.2.7 by MiaAI-Lab (v1.2.7 added `prep_paged`/`pool_paged` to the tower's fields, so the patch had to be
+re-split); it offers the template's `<|video_pad|>` groups and lets the media plan read a group of video rows beside
+image rows. `prepare.sh` builds the decoder the way TensorFold does: FFmpeg 9.0.2 — the release its
+`tools/zig/build_ffmpeg.sh` pins, fetched and `sha256sum`-checked against that same hash — then `zig build video`, and
+installs `libtfvideo.so` in `/opt/tensorfold/libexec/tfvideo`, off every path the server probes, so `VIDEO=0` (the
+default) cannot reach FFmpeg at all; `VIDEO=1` puts that directory on the loader's path and passes
+`--vision-video-tokens` (it refuses `VIDEO=1` with `VISION=0`). The FFmpeg version and hash join `image_hash()`, and the
+image carries FFmpeg's LGPL-2.1 license and the static archives it was linked from. A clip's frame groups count against
+the same 50-group, 16,384-row budget as images, so the defaults hold roughly 50 seconds of footage a request. Verified
+here: the patch compiles (`zig build check-native-cuda-host`, zig 0.17.0, the real CUDA server without kernels), FFmpeg
+9.0.2 and `libtfvideo.so` build on this Spark. Not run here: `scripts/prepare.sh`'s image rebuild and a live video
+request (`tools/visioncheck.py` covers images only). Test: `tools/test_video_input.py` (offline).
+**2026-11-18: `PDF=1` (new, off by default) serves PDF document parts; the image carries a checksummed PDFium.**
+TensorFold v1.2.7 already reads PDF parts in the server (`zig/src/server/pdf.zig`, `pdf_worker.zig`): Anthropic's
+`{"type": "document"}`, OpenAI's `file` / `input_file`, and an `image_url` carrying a `data:application/pdf;base64,` URL,
+refused unless the server was started with `--vision --vision-pdf`. Two pieces were missing on the recipe side, so
+`prepare.sh` now takes `libpdfium.so` out of the pinned pypdfium2 aarch64 wheel (5.14.0, SHA-256 `f1b696e6…`, checked
+with `sha256sum -c` before anything reads the wheel, ~8 MB in the image), sets `TENSORFOLD_LIBPDFIUM` to it, and
+`start.sh` passes `--vision-pdf` when `PDF=1` (it refuses `PDF=1` with `VISION=0`, which the engine would refuse too).
+The pin is part of `image_hash()`, so changing the wheel builds a new image tag; nothing about `PDF=0` reads PDFium, and
+the engine's own caps stay in force (32 MiB a document, 16 pages, `TENSORFOLD_MAX_PDF_PAGES` to lower the count, the
+pages sharing the request's image budget). Asked for by [joernchen](https://github.com/joernchen) (#88), whose engine
+patch v1.2.7 supersedes. Test: `tools/test_pdf_input.py` (offline; runs `start.sh`'s own PDF lines against a stub `die`).
+Not run here: `scripts/prepare.sh` (no image rebuild on this box) and a live PDF request.
+**2026-11-18: the README says what this build serves: the window and video (#89).** The Configuration table and the
+`KV and memory` section still offered `CONTEXT=1048576` with "YaRN factor 4", which `start.sh:39` refuses: the Flash
+Next CUDA family of v1.2.7 refuses a scaled rope (`families/flashnext/cuda_config.zig:189`), so 262,144 is the
+maximum window here, not a default. The `start.sh` usage header's `CONTEXT=1048576` example is replaced by a shorter
+window, and the 1,048,576-token figures stay as the memory arithmetic they are. Reported by [hwstealer](https://github.com/hwstealer) (#89).
+
+The vision section also promised what the CUDA engine does not do. It listed MP4, WebM, MOV and MKV "anything FFmpeg
+decodes", up to 4 videos a request and an hour of footage, and quoted a 30-second video timing; the Flash Next family
+has no video path (`families/flashnext/cuda_images.zig` prepares no frames, `vision/qwen_cuda_media.zig` refuses a
+video token), so a `video_url` part is refused with `content parts must be text or image_url; audio and video inputs
+are unsupported`, and no `libtfvideo` is built into the image (`scripts/prepare.sh` builds `fatbins native`). The
+section now says that, keeps `MAX_VIDEOS` and `TENSORFOLD_VIDEO_TOKENS` as settings that bind nothing here, and points
+at #90 for the patch that would add video. The same paragraph described image decoding as a Python helper with Pillow
+and PyAV; on this engine the decode is in the binary, over the pinned libjpeg-turbo and libwebp. Test:
+`tools/test_readme_claims.py`, which reads the cap out of `start.sh` and fails when the docs offer a window above it,
+promise a YaRN this engine lacks, or describe video input this build refuses.
+
+**2026-11-13: patch `0004`, the MXFP8 prompt tile, ported to v1.2.7: prefill +7 to +9%, a 200k prompt in 95.7 s.**
+
+- `0004-prompt-mxfp8-tile` brings back the v1.1.4 series' relaxed MXFP8 prompt tile (`0006`, with `0015`'s two stages and two blocks an SM): in prompt
+  passes, the MXFP8 projections 1,024 columns or wider (DeltaNet and attention inputs, the attention and DeltaNet outputs) run on a 128 x 128 tile that
+  folds each 32-input block scale into the weights in bf16 (exact: a power-of-two multiply), so one fp32 mma chain covers K. Calls of 128 rows or fewer
+  take a 64 x 64 form of it (new here: the 128 x 128 tile cost 4 to 17 ms of first-token time on short prompts); each output's chain is the same in both,
+  so the bytes are. Decode rounds, verify windows and the MTP head keep the exact kernels. `TF_FLASHNEXT_PROMPT_MX128=0` turns it off; the setting is
+  part of the disk tier's key.
+- Prompt rows are no longer the exact kernels' bits, but within their rounding bound, and a row's bytes do not depend on its chunk, its tile or the
+  other rows of its call, so replies stay independent of drafting and of what else runs (`exact.py` passes).
+- Not ported from `0006`, `0014`, `0015`: v1.2.7 already has the rest in its own form (the writeback and normalize in one launch, `fn_hc_normalize_cols`,
+  `fn_hc_dense_mix8`, the shared expert's down projection straight into its slot, no `y` clear on one rank), and the fused HC2 read-out would save
+  about 1%. The drain between prompt chunks and 768-row head pieces were ported and measured at +0.5%, then dropped (the head pieces needed a
+  scratch cap they did not have: 1,536-row pieces overran `part` and failed the stream).
+- Checked: `tf-cuda-test qmmf-prompt-mx` (new) on the GB10: at the DeltaNet input, attention input, mixer output and a partial-tile shape, the tile's
+  fp32 rows are within the FP64 bound (2% of it used), each row's bytes are equal at 1 / 40 / 77 / 128 / 300 / 3,072 rows, five rows off the tile grid,
+  and in both forms; bf16 out is the fp32 sum rounded once. At 3,072 rows: 80 to 81 TF against the exact lane's 49 to 59 (1.4x to 1.65x); at 16 to 128
+  rows the 64 x 64 form runs as fast as the exact lane. `zig build test-cuda-host` passes (with the disk-key and form tests extended); the image builds;
+  served with the defaults: `exact.py --pad 3000` (551 drafts accepted) and `exact.py` (557), `toolcheck.py` 3/3, `visioncheck.py`, `prompt_reuse.py
+  30000` (worst 99.3%), `context_boundary.py --context 262144` (16 checks), a 199,730-token needle (prefill 95.7 s against 110.9 s without the patch and
+  100.7 s on the v1.1.4 build).
+- A/B with `tools/bench_streams.py` (same image, `TF_FLASHNEXT_PROMPT_MX128=0` against the default): prefill at 4k / 31k / 126k tokens 2,151 / 2,266 /
+  2,151 against 2,303 / 2,443 / 2,293 tok/s (+7% / +8% / +7%; the three-patch build measured 2,143 / 2,252 / 2,140). Against the v1.1.4 build
+  (2,329 / 2,566 / 2,397) prefill is now 1% / 5% / 4% behind. Decode and first-token time are unchanged (5 streams: prose 224.1 / 229.5 tok/s, code
+  201.6 / 199.5, TTFT 183 / 184 ms).
+
+**2026-11-12: TensorFold v1.1.4 to v1.2.7 (`93a2e93e`, 3,452 commits). Three patches instead of seventeen.**
+
+- Triage of the v1.1.4 series against v1.2.7: on v1.2.7 only `0001` and `0002` applied; `0003` to `0017` did not. Most of what they did is now
+  TensorFold's own code, so they are retired, and `scripts/config.sh` sets v1.2.7's switches for them instead:
+  - in v1.2.7 and on by default: sampled streams in the batched head (`0007`, `TF_FLASHNEXT_SAMPLED_HEADS`), GPU top-k candidates of a sampled draw
+    (`0008`, `TF_FLASHNEXT_GPU_TOPK`), the n-gram rows of a shared pass's lanes gathered on a thread (`0010`), pending DeltaNet rows (`0012`,
+    `TF_FLASHNEXT_KEEP_LATE`), the `pread` n-gram reader (`0013`, `TF_FLASHNEXT_PLE_IO`), the shared expert on a side stream and lane-batched DeltaNet
+    (`0016`, `TF_FLASHNEXT_SHARED_SIDE`, `TF_FLASHNEXT_GDN_LANES`) and the running-product stop rule (`0017`, `TF_FLASHNEXT_CONFIDENCE=-0.4`);
+  - in v1.2.7 as opt-ins, turned on here: the K32 prompt expert staging TensorFold adapted from our `0014` (`TF_FLASHNEXT_PROMPT_EXPERT_TILE=2`), the
+    next chunk's n-gram read-ahead (`TF_FLASHNEXT_WARM_AHEAD=1`), the product rule beside other streams (`TF_FLASHNEXT_SHARED_DRAFTS=0`, which `0017`
+    did up to 5 streams), and the 4-bit draft head that `0005` made the default (`TF_FLASHNEXT_DRAFT_HEAD=affine4`);
+  - not carried: the round-cost model (`0009`, it was off), the host draw threads (`0011`), the draft-token read-ahead and chunk tail rule (`0013`), and
+    the MX128 MXFP8 prompt tile and fused HC2 prompt path (`0006`, `0014`, `0015`; v1.2.7 has its own prompt work). Whether any of these still matters is
+    for the v1.2.7 measurement below to show.
+- `0003` (`--kv-cache fp8`) rebased onto v1.2.7, with the old `0005` folded in (the fp8 reader's register prefetch and the bf16 MTP head cache). v1.2.7's
+  attention gained page tables (`TF_FLASHNEXT_KV_PAGES`), per-rank heads and one-launch lane attention; fp8 rows stay contiguous and one-rank, so
+  `--kv-cache fp8` is refused with `--tp`, `--slide`, a captured kernel set or `TF_FLASHNEXT_KV_PAGES`, shared rounds attend lane by lane under it, the
+  reused lane buffers (`TF_FLASHNEXT_LANE_PARTS`) and in-pass prompt-cache marks size their rows by the format, and fp8 states stay off the disk tier
+  (`--learn-conversations` keeps bf16 states only). `0001` and `0002` are unchanged.
+- `libtfgrammar.so` comes from the v1.2.7 release archive (SHA-256 `250b7cd3…`, the release's own `.sha256`). No image of this patch set is published yet,
+  so `scripts/prepare.sh` builds it; the v1.1.4 image stays in the registry.
+- `TF_FLASHNEXT_CHUNK=3072` is now set in `config.sh` (v1.2.7's default is 1,536; the v1.1.4 build's patch 0006 used 3,072): about 4% faster prefill.
+- **API change from v1.2.7:** a nonzero `presence_penalty` or `frequency_penalty` is refused with HTTP 400 for Flash Next (v1.1.4 accepted and ignored them).
+- Checked: the three patches apply to v1.2.7 and give the tested tree; `zig build test-cuda-host` passes on it as on stock v1.2.7 (new host tests for the fp8
+  state, draft and stream sizes, format refusals on restore and the head-cache rule); the image builds; on the GB10 `tf-cuda-test flashnext-kv8`,
+  `flashnext-attn`, `flashnext-pages` and `flashnext-attn-lanes` pass (fp8 reads byte-equal to the bf16 kernels on the dequantized rows; the paged and
+  one-launch bf16 paths unchanged). Served, with the defaults (5 x 262,144, fp8 KV, vision on; the engine admits 5 streams of 4.83 GiB): `exact.py --pad 3000`
+  (552 drafts accepted), `toolcheck.py` 3/3, `visioncheck.py`, `prompt_reuse.py 30000` (worst 99.3%), a 199,730-token needle (prefill 110.9 s against 100.7 s
+  on the v1.1.4 build), `context_boundary.py --context 262144` (16 checks), required / named / Anthropic `any` tool calls and a JSON schema. Not re-run: the
+  sampled-exactness check, sparkDash.
+- A/B with `tools/bench_streams.py` on the same Spark (greedy, 256 tokens, median of 3), v1.1.4 build against v1.2.7 build at 1,536-row passes: decode prose
+  57.8 / 133.4 / 167.9 against 58.5 / 156.1 / 230.1 tok/s at 1 / 3 / 5 streams (+1% / +17% / +37%), code 48.2 / 104.0 / 141.3 against 51.9 / 138.8 / 206.8
+  (+8% / +33% / +46%), TTFT at 5 streams 440 / 372 ms against 177 / 173 ms; prefill at 4k / 31k / 126k tokens 2,329 / 2,566 / 2,397 against 2,108 / 2,166 /
+  2,047 tok/s (-9% / -16% / -15%). With 3,072-row passes v1.2.7 prefills 2,143 / 2,252 / 2,140 (8-12% behind). `TF_FLASHNEXT_PROMPT_EXPERT_TILE=2` against 0:
+  +1% on prefill (noise level). The prefill gap is the v1.1.4 build's MXFP8 prompt kernels (0006, 0014, 0015), not ported.
 
 **2026-10-30: `ABLIT` (new, off by default).** `ABLIT=1` serves NVIDIA's FP4 checkpoint with drowzeys's Keys house-qsa abliteration overlay
 (`drowzeys/keys-Qwen3.8-Flash-Next-NVFP4-FP4-QAD-house-qsa-L3-47` @ `c44f5b92`): `self_attn.o_proj` of the 12 attention (QSA) layers (L3 to L47), from a

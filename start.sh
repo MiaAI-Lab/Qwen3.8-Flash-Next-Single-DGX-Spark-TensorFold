@@ -1,24 +1,28 @@
 #!/usr/bin/env bash
-# Serve Qwen3.8 Flash Next (NVIDIA's QAD FP4 checkpoint by default, CHECKPOINT=int4 for azampatti's INT4-AutoRound) with TensorFold's Zig engine on one DGX Spark:
+# Serve Qwen3.8 Flash Next (NVIDIA's QAD FP4 checkpoint; azampatti's INT4-AutoRound is refused: this engine has no INT4 path) with TensorFold's Zig engine on one DGX Spark:
 # runs scripts/prepare.sh when the image or the checkpoint is not ready, launches tensorfold-native serve on port
 # 8888, waits until the OpenAI API answers, then runs a smoke test. Stop it with ./stop.sh.
 #
 # Usage: ./start.sh [restart] [extra tensorfold-native serve args]
-#   ./start.sh                         # up to 5 requests at once, a 262,144-token window, fp8 KV, image and video, MTP drafts
+#   ./start.sh                         # up to 5 requests at once, a 262,144-token window, fp8 KV, images, MTP drafts
 #   ./start.sh restart                 # stop, then start again; the new arguments are checked before stopping
 #   ./start.sh restart --parallel 2 --context 131072
-#   CONTEXT=1048576 ./start.sh restart # YaRN factor 4; a full 1M prompt does not leave 10 GiB free on one Spark
+#   CONTEXT=131072 ./start.sh restart  # a shorter window leaves more of the KV pool to the other streams
 #   DRAFTS=0 ./start.sh restart        # no MTP drafts (--no-drafts)
+#   DRAFT_VOCAB=nl ./start.sh restart  # Dutch MTP draft vocabulary
 #   DRY_RUN=1 ./start.sh               # print the docker command and exit
 # Extra arguments go to tensorfold-native serve after the defaults, so they win.
 # Settings, from the environment or ./.env (scripts/config.sh):
 #   serving  CONTEXT, PARALLEL, MAX_TOKENS, THINKING, DRAFTS, TEMPERATURE, TOP_P, TOP_K, SERVED_NAME, HOST, PORT
-#   files    CHECKPOINT (nvfp4 | int4), MODEL_ID, MODEL_REVISION, HF_CACHE, KERNEL_CACHE, STATE_DIR
+#   draft    DRAFT_VOCAB (default | nl | path to a host file)
+#   files    CHECKPOINT (nvfp4; int4 is refused), MODEL_ID, MODEL_REVISION, HF_CACHE, KERNEL_CACHE, STATE_DIR
+#   vision   VISION (0|1), VISION_URLS (0|1, public https media), PDF (0|1, PDF document parts through the engine's PDFium),
+#            VIDEO (0|1, video parts; puts the image's libtfvideo.so, FFmpeg 9.0.2, on the loader's path)
 #   ablit    ABLIT=1 serves NVIDIA's FP4 with the Keys house-qsa abliteration overlay (gated; needs an HF token); 0 is stock (default)
 #   image    IMAGE, TF_REPO, TF_REF, ZIG_VERSION, BASE_IMAGE, GHCR_IMAGE, CONTAINER_NAME
 #   setup    PREPARE (auto | 1 | 0), PULL, FOREGROUND=1, WAIT_TIMEOUT, DRY_RUN=1, MEM_NEED_GIB, MEM_CHECK=0
-#   engine   every TENSORFOLD_* and TF_FLASHNEXT_* variable goes into the container
-#            (TENSORFOLD_API_KEY by name only). KV_DTYPE is fp8 or bf16. VISION=1 passes --vision (image and video).
+#   engine   TENSORFOLD_* and TF_FLASHNEXT_* go into the container (TENSORFOLD_API_KEY by name only,
+#            TENSORFOLD_DRAFT_VOCAB set by DRAFT_VOCAB). KV_DTYPE is fp8 or bf16. VISION=1 passes --vision (image and video).
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 source ./scripts/config.sh
@@ -35,9 +39,26 @@ for arg in "$@"; do [[ "$arg" == -h || "$arg" == --help ]] && { usage; exit 0; }
 [[ "$CONTEXT" =~ ^[1-9][0-9]*$ && "$CONTEXT" -le 1048576 ]] || die "CONTEXT is a token count up to 1048576, not $CONTEXT"
 [[ "$PARALLEL" =~ ^([1-9]|1[0-6])$ ]] || die "PARALLEL is 1 to 16, not $PARALLEL"
 [[ "$MAX_TOKENS" =~ ^[1-9][0-9]*$ ]] || die "MAX_TOKENS is a token count, not $MAX_TOKENS"
-for v in THINKING DRAFTS VISION VISION_URLS; do [[ "${!v}" =~ ^[01]$ ]] || die "$v is 0 or 1, not ${!v}"; done
-(( CONTEXT <= 262144 )) || die "CONTEXT=$CONTEXT is past 262,144: TensorFold 1.1.4's Flash Next engine has no YaRN extension"
+for v in THINKING DRAFTS VISION VISION_URLS PDF VIDEO; do [[ "${!v}" =~ ^[01]$ ]] || die "$v is 0 or 1, not ${!v}"; done
+[[ "$PDF" != 1 || "$VISION" == 1 ]] || die "PDF=1 renders pages through the vision path: start it with VISION=1 (the default)"
+[[ "$VIDEO" != 1 || "$VISION" == 1 ]] || die "VIDEO=1 decodes through the vision path: start it with VISION=1 (the default)"
+[[ "$CHECKPOINT" != int4 ]] || die "CHECKPOINT=int4 is not served by this build: TensorFold 1.2.7's Flash Next CUDA engine has no INT4 path (use CHECKPOINT=nvfp4, the default; issue #98)"
+(( CONTEXT <= 262144 )) || die "CONTEXT=$CONTEXT is past 262,144: TensorFold 1.2.7's Flash Next engine has no YaRN extension"
 DRY=0; [[ "${DRY_RUN:-0}" == 1 ]] && DRY=1
+
+DRAFT_VOCAB_ARGS=()
+if [[ "$DRAFT_VOCAB" != default ]]; then
+  draft_path=$DRAFT_VOCAB
+  [[ "$draft_path" != nl ]] || draft_path=data/nl/draft_vocab_nl.txt
+  draft_path=$(realpath -e -- "$draft_path") || die "DRAFT_VOCAB=$DRAFT_VOCAB must name an existing host file"
+  [[ -f "$draft_path" && -r "$draft_path" && -s "$draft_path" ]] || die "DRAFT_VOCAB=$DRAFT_VOCAB must be a readable, nonempty file"
+  draft_size=$(stat -c %s -- "$draft_path") || die "cannot check the size of $draft_path"
+  (( draft_size <= 64 * 1024 * 1024 )) || die "DRAFT_VOCAB=$DRAFT_VOCAB exceeds 64 MiB"
+  draft_container_path=/run/tensorfold/draft-vocab.txt
+  # Docker parses --mount as CSV. Quote the source field for paths with commas or quotes.
+  DRAFT_VOCAB_ARGS=(--mount "type=bind,\"source=${draft_path//\"/\"\"}\",target=$draft_container_path,readonly"
+                   -e "TENSORFOLD_DRAFT_VOCAB=$draft_container_path")
+fi
 
 SERVE_ARGS=(--context "$CONTEXT" --parallel "$PARALLEL" --max-tokens "$MAX_TOKENS"
             --temperature "$TEMPERATURE" --top-p "$TOP_P" --top-k "$TOP_K")
@@ -46,10 +67,15 @@ if [[ "$THINKING" == 1 ]]; then SERVE_ARGS+=(--thinking); else SERVE_ARGS+=(--no
 [[ "$KV_DTYPE" =~ ^(bf16|fp8)$ ]] || die "KV_DTYPE is bf16 or fp8, not $KV_DTYPE"
 SERVE_ARGS+=(--kv-cache "$KV_DTYPE")
 [[ "$MAX_VIDEOS" =~ ^[0-9]+$ ]] || die "MAX_VIDEOS is a count, not $MAX_VIDEOS"
+[[ "$TENSORFOLD_VIDEO_TOKENS" =~ ^[0-9]+$ ]] || die "TENSORFOLD_VIDEO_TOKENS is a token count, not $TENSORFOLD_VIDEO_TOKENS"
 if [[ "$VISION" == 1 ]]; then
   SERVE_ARGS+=(--vision --vision-max-images "$TENSORFOLD_MAX_IMAGES" --vision-max-videos "$MAX_VIDEOS"
                --vision-image-tokens "$TENSORFOLD_IMAGE_TOKENS")
   [[ "$VISION_URLS" == 1 ]] && SERVE_ARGS+=(--vision-urls)
+  [[ "$PDF" == 1 ]] && SERVE_ARGS+=(--vision-pdf)
+  # the engine's own ceiling for --vision-video-tokens is 64 to 262,144 rows; better to say so here than at serve time
+  (( TENSORFOLD_VIDEO_TOKENS >= 64 && TENSORFOLD_VIDEO_TOKENS <= 262144 )) || die "TENSORFOLD_VIDEO_TOKENS is 64 to 262144 (the engine's range for --vision-video-tokens), not $TENSORFOLD_VIDEO_TOKENS"
+  [[ "$VIDEO" == 1 ]] && SERVE_ARGS+=(--vision-video-tokens "$TENSORFOLD_VIDEO_TOKENS")
 fi
 USER_ARGS=("$@")
 arg_value() {
@@ -118,6 +144,9 @@ if (( have_image )); then
   [[ "$kernels" == embedded ]] || missing "$IMAGE is not an image of this recipe (tf.kernels=${kernels:-?}): scripts/prepare.sh --rebuild"
 fi
 KCACHE=$(docker image inspect -f '{{index .Config.Labels "tf.patches"}}' "$IMAGE" 2>/dev/null || true)
+if (( have_image )) && [[ "$DRAFT_VOCAB" != default && "$KCACHE" != "$(image_hash)" ]]; then
+  missing "DRAFT_VOCAB=$DRAFT_VOCAB needs an image built with these patches: run PULL=0 scripts/prepare.sh or use PREPARE=auto"
+fi
 [[ "$KCACHE" =~ ^[0-9a-f]{12}$ ]] || KCACHE=$(image_hash)
 rev=$(snapshot_rev)
 sub=$(model_sub)
@@ -127,7 +156,7 @@ MODEL_ARG="/root/.cache/huggingface/$sub"
 step 2 "Checks: arguments, previous server, port, memory"
 if (( have_image )); then
   code=0
-  docker run --rm --network none --entrypoint /opt/tensorfold/native/bin/tensorfold-native "$IMAGE" \
+  docker run --rm --network none "${DRAFT_VOCAB_ARGS[@]}" --entrypoint /opt/tensorfold/native/bin/tensorfold-native "$IMAGE" \
     serve /nonexistent/argument-check --name "$SERVED_NAME" --host "$HOST" --port "$PORT" "${SERVE_ARGS[@]}" "${USER_ARGS[@]}" \
     >/dev/null 2>"$STATE_DIR/args.err" || code=$?
   if (( code == 2 )) || ! grep -q 'neither a directory' "$STATE_DIR/args.err"; then
@@ -168,20 +197,25 @@ fi
 
 ENV_ARGS=(-e HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}")
 while IFS='=' read -r name _; do
-  [[ "$name" == TENSORFOLD_API_KEY ]] && continue
+  [[ "$name" == TENSORFOLD_API_KEY || "$name" == TENSORFOLD_DRAFT_VOCAB ]] && continue
   ENV_ARGS+=(-e "$name=${!name}")
 done < <(env | grep -E '^(TENSORFOLD|TF_FLASHNEXT)_[A-Z0-9_]+=' || true)
 KEY_ARGS=(); [[ -z "${TENSORFOLD_API_KEY:-}" ]] || { export TENSORFOLD_API_KEY; KEY_ARGS=(-e TENSORFOLD_API_KEY); }
 
 step 3 "Launch: container $CONTAINER_NAME"
+# libtfvideo.so (FFmpeg, VIDEO=1) is built into the image but kept off every path the server probes for it, in libexec/tfvideo; VIDEO=1 is what puts that
+# directory on the loader's path. The container's own shell composes the value so what the NVIDIA runtime injected (the CUDA stubs) stays in front of it.
+CMD_PREFIX=()
+[[ "$VIDEO" == 1 ]] && CMD_PREFIX=(sh -c 'export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/opt/tensorfold/libexec/tfvideo"; exec "$@"' tfvideo)
 log "tensorfold-native serve $MODEL_ARG --name $SERVED_NAME --host $HOST --port $PORT ${SERVE_ARGS[*]} ${USER_ARGS[*]}"
 here_cmd=(docker run -d --name "$CONTAINER_NAME"
           --gpus all --ipc=host --network host
           --ulimit memlock=-1 --ulimit stack=67108864
-          "${ENV_ARGS[@]}" "${KEY_ARGS[@]}"
+          "${ENV_ARGS[@]}" "${KEY_ARGS[@]}" "${DRAFT_VOCAB_ARGS[@]}"
           -v "$HF_CACHE":/root/.cache/huggingface:ro
           -v "$KERNEL_CACHE/$KCACHE":/cache
           "$IMAGE"
+          ${CMD_PREFIX[@]+"${CMD_PREFIX[@]}"}
           tensorfold-native serve "$MODEL_ARG" --name "$SERVED_NAME" --host "$HOST" --port "$PORT"
           "${SERVE_ARGS[@]}" "${USER_ARGS[@]}")
 if (( DRY )); then

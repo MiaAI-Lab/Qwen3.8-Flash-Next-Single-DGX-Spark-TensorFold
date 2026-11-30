@@ -1,0 +1,542 @@
+diff --git a/zig/kernels/cuda/flashnext_batch.cu b/zig/kernels/cuda/flashnext_batch.cu
+index c52f183..4b3473d 100644
+--- a/zig/kernels/cuda/flashnext_batch.cu
++++ b/zig/kernels/cuda/flashnext_batch.cu
+@@ -587,3 +587,6 @@ extern "C" __global__ void fn_ep_picks(const int* __restrict__ picks, int* __res
+ 
+ // The prompt GDN block in one kernel a value head (front, chain, gated norm; their bits), no fp32 rows through memory.
+ #include "flashnext_gdn_fused.cuh"
++
++// The prompt GDN block chunkwise (WY form, TF_FLASHNEXT_GDN_WY): not the same bits, opt-in.
++#include "flashnext_gdn_wy.cuh"
+diff --git a/zig/kernels/cuda/flashnext_gdn_wy.cuh b/zig/kernels/cuda/flashnext_gdn_wy.cuh
+new file mode 100644
+index 0000000..44ddf44
+--- /dev/null
++++ b/zig/kernels/cuda/flashnext_gdn_wy.cuh
+@@ -0,0 +1,394 @@
++// Flash Next prompt GDN, chunkwise (WY form) on bf16 tensor cores: one CTA a value head walks the prompt in chunks of T = 16 rows
++// (a CTA may hold 99 KB of shared memory on this part, so 64-row chunks do not fit). With c the running sum of log g in the chunk:
++//   (I + A) Z = [beta v | beta gamma k]        A[j][l] = beta_j e^(c_j - c_l) k_j . k_l  (l < j), Z = [Um | Wm] by forward substitution in fp32
++//   delta     = Um - Wm S^T
++//   y         = gamma q S^T + P delta           P[j][l] = e^(c_j - c_l) q_j . k_l         (l <= j)
++//   S'        = gamma_C S + delta^T (e^(c_C - c_l) k_l)
++// 4 producer warps make a chunk's inputs (conv, silu, norms, gates, A, P, the solve) a chunk ahead, into one of two buffer sets; 8
++// consumer warps own the state in registers (a warp 16 value rows, as the mma accumulator layout of (v, k)) and run the products
++// and the gated norm. Named barriers pass a set from the producers (FULL) to the consumers and back (EMPTY).
++// A fp32 operand x is split x = hi + lo in bf16 and a product takes the terms the masks below name (bit 0 hi*hi, bit 1 lo*hi,
++// bit 2 hi*lo). Not the same bits as fn_gdn_fused (another order of sums, fast exp and divide in the front): opt-in (TF_FLASHNEXT_GDN_WY).
++#ifndef WY_G5
++#define WY_G5 7  // y's q S^T
++#endif
++#ifndef WY_G4
++#define WY_G4 7  // wm S^T (feeds the state)
++#endif
++#ifndef WY_G6
++#define WY_G6 7  // P delta
++#endif
++#ifndef WY_G7
++#define WY_G7 7  // delta^T k (feeds the state)
++#endif
++#ifndef WY_AK
++#define WY_AK 7  // k k^T (feeds the solve) and q k^T
++#endif
++namespace gdn_wy {
++using namespace fn_gdn;
++typedef __nv_bfloat16 Op;
++constexpr int T = 16, D = 128, NC = 256, NP = 256, TH = NC + NP, QS = 136, KTS = T + 8, PS = T + 8, ASF = T + 4, UF = D + 4;
++constexpr int SZQ = T * QS * 2, SZKT = D * KTS * 2, SZP = T * PS * 2, SZU = T * UF * 4;
++// one buffer set: q hi/lo, Wm hi/lo, e^(c_C - c_l) k_l transposed [k][l] hi/lo, P [t][l] hi/lo, Um (then y), gamma
++constexpr int O_QH = 0, O_QL = SZQ, O_WH = 2 * SZQ, O_WL = 3 * SZQ, O_TH = 4 * SZQ, O_TL = O_TH + SZKT, O_PH = O_TL + SZKT,
++              O_PL = O_PH + SZP, O_U = O_PL + SZP, O_G = O_U + SZU, SET = O_G + T * 4;
++// producer scratch: k hi/lo, A, partial sums, c, beta, gamma
++constexpr int X_KH = 2 * SET, X_KL = X_KH + SZQ, X_A = X_KL + SZQ, X_PQ = X_A + T * ASF * 4, X_PK = X_PQ + T * 4 * 4, X_SC = X_PK + T * 4 * 4,
++              X_SB = X_SC + T * 4, X_SG = X_SB + T * 4;
++constexpr int SMEM = X_SG + T * 4;
++enum { B_FULL = 1, B_EMPTY = 3, B_PROD = 5, B_CONS = 6 };  // FULL / EMPTY: + set
++
++__device__ __forceinline__ uint32_t sa(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
++__device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
++    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(sa(p)) : "memory");
++}
++__device__ __forceinline__ void ldsm2(uint32_t (&r)[2], const void* p) {
++    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r[0]), "=r"(r[1]) : "r"(sa(p)) : "memory");
++}
++__device__ __forceinline__ void mma(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
++    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
++                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
++                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
++}
++__device__ __forceinline__ void bar_sync(int id, int n) { asm volatile("bar.sync %0, %1;\n" ::"r"(id), "r"(n) : "memory"); }
++__device__ __forceinline__ void bar_arrive(int id, int n) { asm volatile("bar.arrive %0, %1;\n" ::"r"(id), "r"(n) : "memory"); }
++__device__ __forceinline__ __nv_bfloat16 bfh(float x) { return __float2bfloat16_rn(x); }
++__device__ __forceinline__ float o2f(__nv_bfloat16 h) { return __bfloat162float(h); }
++__device__ __forceinline__ uint32_t u32(__nv_bfloat162 h) { return *reinterpret_cast<uint32_t*>(&h); }
++// x = hi + lo in bf16 pairs
++__device__ __forceinline__ void split2(float x0, float x1, uint32_t& hi, uint32_t& lo) {
++    const __nv_bfloat162 h = __floats2bfloat162_rn(x0, x1);
++    const float2 hf = __bfloat1622float2(h);
++    hi = u32(h);
++    lo = u32(__floats2bfloat162_rn(x0 - hf.x, x1 - hf.y));
++}
++// the A fragment of 16 k's from the C-layout tiles t0 (k 0..7) and t1 (k 8..15)
++__device__ __forceinline__ void afrag(const float (&t0)[4], const float (&t1)[4], uint32_t (&hi)[4], uint32_t (&lo)[4]) {
++    split2(t0[0], t0[1], hi[0], lo[0]);
++    split2(t0[2], t0[3], hi[1], lo[1]);
++    split2(t1[0], t1[1], hi[2], lo[2]);
++    split2(t1[2], t1[3], hi[3], lo[3]);
++}
++// c += the masked terms of (ah + al)(bh + bl)
++template <int M>
++__device__ __forceinline__ void mm(float (&c)[4], const uint32_t (&ah)[4], const uint32_t (&al)[4], uint32_t bh0, uint32_t bh1, uint32_t bl0, uint32_t bl1) {
++    if (M & 1) mma(c, ah, bh0, bh1);
++    if (M & 2) mma(c, al, bh0, bh1);
++    if (M & 4) mma(c, ah, bl0, bl1);
++}
++// B fragments of two n-tiles (rows n0 .. n0 + 15 of a [n][k] bf16 array), k0 .. k0 + 15
++__device__ __forceinline__ void bfrag2(uint32_t (&r)[4], const Op* base, int stride, int n0, int k0, int lane) {
++    const int m = lane >> 3;
++    ldsm4(r, base + (size_t)(n0 + (m >> 1) * 8 + (lane & 7)) * stride + k0 + (m & 1) * 8);
++}
++__device__ __forceinline__ void afrag_smem(uint32_t (&r)[4], const Op* base, int stride, int m0, int k0, int lane) {
++    ldsm4(r, base + (size_t)(m0 + (lane & 15)) * stride + k0 + (lane >> 4) * 8);
++}
++__device__ __forceinline__ void bfrag1(uint32_t (&r)[2], const Op* base, int stride, int n0, int k0, int lane) {
++    ldsm2(r, base + (size_t)(n0 + (lane & 7)) * stride + k0 + ((lane >> 3) & 1) * 8);
++}
++
++struct Set {
++    Op *qh, *ql, *wh, *wl, *th, *tl, *ph, *pl;
++    float *u, *g;
++    __device__ Set(unsigned char* base) {
++        qh = reinterpret_cast<Op*>(base + O_QH), ql = reinterpret_cast<Op*>(base + O_QL);
++        wh = reinterpret_cast<Op*>(base + O_WH), wl = reinterpret_cast<Op*>(base + O_WL);
++        th = reinterpret_cast<Op*>(base + O_TH), tl = reinterpret_cast<Op*>(base + O_TL);
++        ph = reinterpret_cast<Op*>(base + O_PH), pl = reinterpret_cast<Op*>(base + O_PL);
++        u = reinterpret_cast<float*>(base + O_U), g = reinterpret_cast<float*>(base + O_G);
++    }
++};
++
++template <int NK, int NV>
++__device__ __forceinline__ void run(const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs,
++                                    const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log,
++                                    const float* __restrict__ dt_bias, const float* state_in, float* state_out, int rows,
++                                    const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out,
++                                    float* __restrict__ xs, float* __restrict__ ys_out) {
++    constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
++    extern __shared__ __align__(16) unsigned char smem[];
++    const int hv = blockIdx.x, hk = hv / (NV / NK), tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int g = lane >> 2, c4 = lane & 3;
++    const int nch = (rows + T - 1) / T;
++    if (tid >= NC) {
++        // ================= producers: thread p is channel d of the key and value heads =================
++        const int p = tid - NC, pw = p >> 5, d = p & 127, h = p >> 7, j0 = 8 * h;  // channel d, rows j0 .. j0 + 7
++        Op* tKh = reinterpret_cast<Op*>(smem + X_KH);
++        Op* tKl = reinterpret_cast<Op*>(smem + X_KL);
++        float* sA = reinterpret_cast<float*>(smem + X_A);
++        float* pq = reinterpret_cast<float*>(smem + X_PQ);
++        float* pk = reinterpret_cast<float*>(smem + X_PK);
++        float* sc = reinterpret_cast<float*>(smem + X_SC);
++        float* sb = reinterpret_cast<float*>(smem + X_SB);
++        float* sgt = reinterpret_cast<float*>(smem + X_SG);
++        const int ch[3] = {hk * DK + d, NK * DK + hk * DK + d, 2 * NK * DK + hv * DV + d};
++        float w[3][TAPS];
++#pragma unroll
++        for (int c3 = 0; c3 < 3; ++c3)
++#pragma unroll
++            for (int tap = 0; tap < TAPS; ++tap) w[c3][tap] = __bfloat162float(cw[ch[c3] * TAPS + tap]);
++        const float nea = -expf(a_log[hv]), dtb = dt_bias[hv];
++        // a chunk's loads, all together and branch-free (rows past the pass clamp and mask below); the next chunk's go out before this one's solve
++        __nv_bfloat16 raw[3][8 + TAPS - 1];
++        __nv_bfloat16 ga, gb;
++        auto issue = [&](int cx) {
++            const int rx = cx * T;
++#pragma unroll
++            for (int c3 = 0; c3 < 3; ++c3)
++#pragma unroll
++                for (int k = 0; k < 8 + TAPS - 1; ++k) {
++                    const int at = min(rx + j0 + k, rows + TAPS - 2);
++                    const __nv_bfloat16* q = at < TAPS - 1 ? cs + (size_t)at * C : P + (size_t)(at - (TAPS - 1)) * PW;
++                    raw[c3][k] = q[ch[c3]];
++                }
++            const int gr = min(rx + (lane & 15), rows - 1);
++            ga = P[(size_t)gr * PW + C + NV * DV + NV + hv];
++            gb = P[(size_t)gr * PW + C + NV * DV + hv];
++        };
++        issue(0);
++        for (int cj = 0; cj < nch; ++cj) {
++            const int r0 = cj * T, n = min(T, rows - r0);
++            Set st(smem + (cj & 1) * SET);
++            float xq[8], xk[8], xv[8];
++            {
++                float* dst[3] = {xq, xk, xv};
++#pragma unroll
++                for (int c3 = 0; c3 < 3; ++c3) {
++#pragma unroll
++                    for (int j = 0; j < 8; ++j) {
++                        float acc = 0.0f;
++#pragma unroll
++                        for (int tap = 0; tap < TAPS; ++tap) acc = acc + w[c3][tap] * (j0 + j + tap < n + TAPS - 1 ? __bfloat162float(raw[c3][j + tap]) : 0.0f);
++                        const float o = bf(__fdividef(acc, 1.0f + __expf(-acc)));
++                        dst[c3][j] = j0 + j < n ? o : 0.0f;
++                    }
++                }
++            }
++#pragma unroll
++            for (int j = 0; j < 8; ++j) {
++                const float sq = warp_sum(xq[j] * xq[j]), sk = warp_sum(xk[j] * xk[j]);
++                if (lane == 0) pq[(j0 + j) * 4 + (pw & 3)] = sq, pk[(j0 + j) * 4 + (pw & 3)] = sk;
++            }
++            if (pw == 0) {  // rows 0 .. 15 on lanes 0 .. 15: log decay, beta, the running sum
++                float lg = 0.0f, bt = 0.0f;
++                if ((lane & 15) < n) {
++                    lg = nea * softplusf_(__bfloat162float(ga) + dtb);
++                    bt = bf(sigmoidf_(__bfloat162float(gb)));
++                }
++                float x = lg;
++#pragma unroll
++                for (int o = 1; o < 16; o <<= 1) {
++                    const float y = __shfl_up_sync(0xffffffffu, x, o, 16);
++                    if ((lane & 15) >= o) x = x + y;
++                }
++                if (lane < 16) sc[lane] = x, sb[lane] = bt, sgt[lane] = expf(x);
++            }
++            bar_sync(B_PROD, NP);
++            if (cj >= 2) bar_sync(B_EMPTY + (cj & 1), TH);  // the set's last chunk is done
++            if (p < T) st.g[p] = sgt[p];
++            {
++                const float cl = sc[T - 1];
++#pragma unroll
++                for (int jj = 0; jj < 8; ++jj) {
++                    const int j = j0 + jj;
++                    const float4 a = *reinterpret_cast<const float4*>(pq + j * 4), b = *reinterpret_cast<const float4*>(pk + j * 4);
++                    const float iq = rsqrtf(((a.x + a.y) + a.z) + a.w + 1e-6f) * 0.088388347648318447f;
++                    const float ik = rsqrtf(((b.x + b.y) + b.z) + b.w + 1e-6f);
++                    const float q = xq[jj] * iq, k = xk[jj] * ik, kt = k * __expf(cl - sc[j]);
++                    const Op qh = bfh(q), kh = bfh(k), th = bfh(kt);
++                    st.qh[j * QS + d] = qh, st.ql[j * QS + d] = bfh(q - o2f(qh));
++                    tKh[j * QS + d] = kh, tKl[j * QS + d] = bfh(k - o2f(kh));
++                    st.th[d * KTS + j] = th, st.tl[d * KTS + j] = bfh(kt - o2f(th));
++                    st.u[j * UF + d] = xv[jj];
++                }
++            }
++            bar_sync(B_PROD, NP);
++            if (pw < 4) {  // A (warp 0, 2) and P (warp 1, 3): 16 x 8 tiles
++                const int mat = pw & 1, nt = pw >> 1;
++                float c[4] = {0, 0, 0, 0};
++#pragma unroll
++                for (int s = 0; s < 8; ++s) {
++                    uint32_t ah[4], al[4], bh[2], bl[2];
++                    afrag_smem(ah, mat ? st.qh : tKh, QS, 0, 16 * s, lane);
++                    afrag_smem(al, mat ? st.ql : tKl, QS, 0, 16 * s, lane);
++                    bfrag1(bh, tKh, QS, 8 * nt, 16 * s, lane);
++                    bfrag1(bl, tKl, QS, 8 * nt, 16 * s, lane);
++                    mm<WY_AK>(c, ah, al, bh[0], bh[1], bl[0], bl[1]);
++                }
++#pragma unroll
++                for (int e = 0; e < 4; ++e) {
++                    const int t = g + (e >> 1) * 8, l = 8 * nt + 2 * c4 + (e & 1);
++                    const float dec = expf(sc[t] - sc[l]);
++                    if (mat == 0) sA[t * ASF + l] = l < t ? sb[t] * dec * c[e] : 0.0f;
++                    else {
++                        const float pv = l <= t ? dec * c[e] : 0.0f;
++                        const Op ph = bfh(pv);
++                        st.ph[t * PS + l] = ph;
++                        st.pl[t * PS + l] = bfh(pv - o2f(ph));
++                    }
++                }
++            }
++            if (cj + 1 < nch) issue(cj + 1);
++            bar_sync(B_PROD, NP);
++            {  // solve (I + A) Z = [beta v | beta gamma k], this thread's column (v d for the first 128 threads, k d for the rest)
++                const bool isv = h == 0;
++                float z[T];
++#pragma unroll
++                for (int j = 0; j < T; ++j) {
++                    const float r = sb[j] * (isv ? st.u[j * UF + d] : sgt[j] * (o2f(tKh[j * QS + d]) + o2f(tKl[j * QS + d])));
++                    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
++#pragma unroll
++                    for (int l = 0; l + 3 < j; l += 4) {
++                        const float4 a4 = *reinterpret_cast<const float4*>(sA + j * ASF + l);
++                        s0 = fmaf(a4.x, z[l], s0), s1 = fmaf(a4.y, z[l + 1], s1), s2 = fmaf(a4.z, z[l + 2], s2), s3 = fmaf(a4.w, z[l + 3], s3);
++                    }
++#pragma unroll
++                    for (int l = (j / 4) * 4; l < j; ++l) s0 = fmaf(sA[j * ASF + l], z[l], s0);
++                    z[j] = r - ((s0 + s1) + (s2 + s3));
++                    if (isv) st.u[j * UF + d] = z[j];
++                    else {
++                        const Op zh = bfh(z[j]);
++                        st.wh[j * QS + d] = zh;
++                        st.wl[j * QS + d] = bfh(z[j] - o2f(zh));
++                    }
++                }
++            }
++            bar_arrive(B_FULL + (cj & 1), TH);
++            bar_sync(B_PROD, NP);  // the scratch is free for the next chunk
++        }
++    } else {
++        // ================= consumers: warp w owns value rows 16 w .. 16 w + 15 =================
++        float stt[16][4];
++#pragma unroll
++        for (int j = 0; j < 16; ++j) {
++            const float* p0 = state_in + (size_t)hv * D * D + (size_t)(16 * warp + g) * D + 8 * j + 2 * c4;
++            const float2 a = *reinterpret_cast<const float2*>(p0), b = *reinterpret_cast<const float2*>(p0 + 8 * D);
++            stt[j][0] = a.x, stt[j][1] = a.y, stt[j][2] = b.x, stt[j][3] = b.y;
++        }
++        float nws[4];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) nws[i] = __bfloat162float(norm_w[lane + 32 * i]);
++        float zr[2][4];
++        auto zissue = [&](int cx) {
++#pragma unroll
++            for (int i = 0; i < 2; ++i)
++#pragma unroll
++                for (int j = 0; j < 4; ++j) zr[i][j] = __bfloat162float(P[(size_t)min(cx * T + warp + 8 * i, rows - 1) * PW + C + hv * DV + lane + 32 * j]);
++        };
++        zissue(0);
++        for (int cj = 0; cj < nch; ++cj) {
++            const int r0 = cj * T, n = min(T, rows - r0);
++            Set st(smem + (cj & 1) * SET);
++            bar_sync(B_FULL + (cj & 1), TH);
++            // ---- o1^T = S q^T and acc = S Wm^T together: the state's fragments split once
++            float o1[2][4], acc[2][4];
++#pragma unroll
++            for (int j = 0; j < 2; ++j)
++#pragma unroll
++                for (int e = 0; e < 4; ++e) o1[j][e] = acc[j][e] = 0.0f;
++#pragma unroll
++            for (int s = 0; s < 8; ++s) {
++                uint32_t ah[4], al[4], qh[4], ql[4], wh[4], wl[4];
++                afrag(stt[2 * s], stt[2 * s + 1], ah, al);
++                bfrag2(qh, st.qh, QS, 0, 16 * s, lane);
++                bfrag2(ql, st.ql, QS, 0, 16 * s, lane);
++                bfrag2(wh, st.wh, QS, 0, 16 * s, lane);
++                bfrag2(wl, st.wl, QS, 0, 16 * s, lane);
++                mm<WY_G5>(o1[0], ah, al, qh[0], qh[1], ql[0], ql[1]);
++                mm<WY_G5>(o1[1], ah, al, qh[2], qh[3], ql[2], ql[3]);
++                mm<WY_G4>(acc[0], ah, al, wh[0], wh[1], wl[0], wl[1]);
++                mm<WY_G4>(acc[1], ah, al, wh[2], wh[3], wl[2], wl[3]);
++            }
++            // ---- delta^T = Um^T - S Wm^T (value rows 16 warp + g (+ 8), columns t = 8 j + 2 c4 (+ 1))
++            float dT[2][4];
++#pragma unroll
++            for (int j = 0; j < 2; ++j)
++#pragma unroll
++                for (int e = 0; e < 4; ++e) {
++                    const int v = 16 * warp + g + (e >> 1) * 8, t = 8 * j + 2 * c4 + (e & 1);
++                    dT[j][e] = st.u[t * UF + v] - acc[j][e];
++                }
++            uint32_t dh[4], dl[4];
++            afrag(dT[0], dT[1], dh, dl);
++            // ---- y^T = gamma o1^T + delta^T P^T, into Um's place (own columns)
++            {
++                float a6[2][4];
++#pragma unroll
++                for (int j = 0; j < 2; ++j)
++#pragma unroll
++                    for (int e = 0; e < 4; ++e) a6[j][e] = 0.0f;
++                uint32_t bh[4], bl[4];
++                bfrag2(bh, st.ph, PS, 0, 0, lane);
++                bfrag2(bl, st.pl, PS, 0, 0, lane);
++                mm<WY_G6>(a6[0], dh, dl, bh[0], bh[1], bl[0], bl[1]);
++                mm<WY_G6>(a6[1], dh, dl, bh[2], bh[3], bl[2], bl[3]);
++#pragma unroll
++                for (int j = 0; j < 2; ++j)
++#pragma unroll
++                    for (int e = 0; e < 4; ++e) {
++                        const int v = 16 * warp + g + (e >> 1) * 8, t = 8 * j + 2 * c4 + (e & 1);
++                        st.u[t * UF + v] = bf(fmaf(st.g[t], o1[j][e], a6[j][e]));
++                    }
++            }
++            // ---- S = gamma_C S + delta^T K~
++            {
++                const float gc = st.g[T - 1];
++#pragma unroll
++                for (int j = 0; j < 16; ++j)
++#pragma unroll
++                    for (int e = 0; e < 4; ++e) stt[j][e] *= gc;
++#pragma unroll
++                for (int jj = 0; jj < 8; ++jj) {
++                    uint32_t bh[4], bl[4];
++                    bfrag2(bh, st.th, KTS, 16 * jj, 0, lane);
++                    bfrag2(bl, st.tl, KTS, 16 * jj, 0, lane);
++                    mm<WY_G7>(stt[2 * jj], dh, dl, bh[0], bh[1], bl[0], bl[1]);
++                    mm<WY_G7>(stt[2 * jj + 1], dh, dl, bh[2], bh[3], bl[2], bl[3]);
++                }
++            }
++            bar_sync(B_CONS, NC);  // every warp's y is in Um's place
++            // ---- gated norm of the chunk's rows (fn_gdn_norm's arithmetic): a warp rows warp, warp + 8
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++                const int t = warp + 8 * i;
++                if (t >= n) continue;
++                const int r = r0 + t;
++                const float4 y4 = *reinterpret_cast<const float4*>(st.u + t * UF + lane * 4);
++                float ss = 0.0f;
++                ss = ss + y4.x * y4.x, ss = ss + y4.y * y4.y, ss = ss + y4.z * y4.z, ss = ss + y4.w * y4.w;
++                ss = warp_sum(ss);
++                const float rinv = rsqrtf(ss / (float)DV + eps);
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const int v = lane + 32 * j;
++                    const float y = st.u[t * UF + v];
++                    if (ys_out) ys_out[((size_t)r * NV + hv) * DV + v] = y;
++                    const float yn = bf(bf(y * rinv) * nws[j]);
++                    const float o = bf(yn * __fdividef(1.0f, 1.0f + __expf(-zr[i][j])));
++                    out[(size_t)r * NV * DV + hv * DV + v] = __float2bfloat16_rn(o);
++                    const float gs = warp_sum(o);
++                    if (lane == 0) xs[(size_t)r * (NV * DV / 32) + hv * (DV / 32) + j] = gs;
++                }
++            }
++            if (cj + 1 < nch) zissue(cj + 1);
++            if (cj + 2 < nch) bar_arrive(B_EMPTY + (cj & 1), TH);  // this warp is done with the set
++        }
++#pragma unroll
++        for (int j = 0; j < 16; ++j) {
++            float* p0 = state_out + (size_t)hv * D * D + (size_t)(16 * warp + g) * D + 8 * j + 2 * c4;
++            *reinterpret_cast<float2*>(p0) = make_float2(stt[j][0], stt[j][1]);
++            *reinterpret_cast<float2*>(p0 + 8 * D) = make_float2(stt[j][2], stt[j][3]);
++        }
++    }
++}
++}  // namespace gdn_wy
++
++// fn_gdn_fused's launch (no cache marks) through the chunkwise form; ys_out (fp32 readouts) may be null
++extern "C" __global__ void __launch_bounds__(gdn_wy::TH) fn_gdn_wy(
++        const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
++        const float* __restrict__ a_log, const float* __restrict__ dt_bias, const float* state_in, float* state_out, int rows,
++        const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs,
++        float* __restrict__ ys_out) {
++    gdn_wy::run<16, 48>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out);
++}
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index 9a53515..be68c87 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -265,7 +265,12 @@ pub fn Pass(comptime Tri: type) type {
+                 // the three in one kernel a value head: the same per-row op sequences, no fp32 rows through memory
+                 const st = self.seq.state[li].ptr;
+                 const in: gdn_fused.In = .{ .proj = s.proj, .conv = self.seq.conv[li].ptr, .cw = lw.cw.ptr, .a_log = lw.a_log.ptr, .dt = lw.dt.ptr, .state = st, .state_out = if (keep.state_out != 0) keep.state_out else st, .norm = lw.norm.ptr, .heads = h, .cuts = cuts };
+-                try gdn_fused.launch(g.fused, self.stream, in, n, s.gout, s.gxs);
++                // TF_FLASHNEXT_GDN_WY: whole heads, a pass of 128 rows or more with no cache mark inside, the chunkwise kernel
++                if (self.k.gdn_wy) |wy| {
++                    if (h.nv == gdn.nv and cuts[0].row == 0 and cuts[1].row == 0 and n >= @import("cuda_prompt_knobs.zig").gdn_wy_min_rows) {
++                        try gdn_fused.launchWy(wy, self.stream, in, n, s.gout, s.gxs);
++                    } else try gdn_fused.launch(g.fused, self.stream, in, n, s.gout, s.gxs);
++                } else try gdn_fused.launch(g.fused, self.stream, in, n, s.gout, s.gxs);
+             } else if (self.lanes.len == 0 and keep.log != 0) {
+                 // pending rows (one GPU, whole heads: --tp refuses them): the window goes into the log after them
+                 try late.front(self.k, self.stream, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, keep);
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index 8e71f1a..a77635f 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -44,6 +44,7 @@ pub const Forms = struct {
+     fact_rows: usize = 64, // TF_FLASHNEXT_FACT_ROWS (maxInt: never)
+     mx_min_n: usize = 1024, // TF_FLASHNEXT_PROMPT_MX128 (0: the exact kernels in prompt passes too)
+     shared_mx: bool = false, // TF_FLASHNEXT_PROMPT_SHARED_MX: the shared expert's prompt rows on that tile too
++    gdn_wy: bool = false, // TF_FLASHNEXT_GDN_WY: prompt passes' DeltaNet chunkwise on tensor cores (not the same bits)
+ 
+     pub fn resolve() Forms {
+         return .{
+@@ -55,6 +56,7 @@ pub const Forms = struct {
+             .fact_rows = @import("cuda_nvfp4_tile.zig").factRows(),
+             .mx_min_n = @import("cuda_prompt_knobs.zig").mx128MinN(),
+             .shared_mx = @import("cuda_prompt_knobs.zig").sharedMx(),
++            .gdn_wy = @import("cuda_prompt_knobs.zig").gdnWy(),
+         };
+     }
+ };
+@@ -80,6 +82,8 @@ pub const Kernels = struct {
+     /// The DeltaNet kernels for the whole layer's heads and for a rank's half under the head split (gdnSet).
+     gdn: Gdn,
+     gdn_h8: Gdn,
++    /// TF_FLASHNEXT_GDN_WY=1: fn_gdn_wy, the whole layer's heads only (null: off).
++    gdn_wy: ?cuda.Function = null,
+     /// TF_FLASHNEXT_KEEP_LATE (whole heads only): the front into a stream's pending-row log, the chain with them.
+     front_log: cuda.Function,
+     chain_late: cuda.Function,
+@@ -144,6 +148,12 @@ pub const Kernels = struct {
+         k.select_lanes = try k.batch.function("fn_qsa_select_lanes");
+         k.gdn = try Gdn.load(k.batch, "");
+         k.gdn_h8 = try Gdn.load(k.batch, "_h8");
++        k.gdn_wy = null;
++        if (k.forms.gdn_wy) {
++            const f = try k.batch.function("fn_gdn_wy");
++            try f.allowDynamicShared(state.gdn_wy_smem);
++            k.gdn_wy = f;
++        }
+         k.front_log = try k.batch.function("fn_gdn_front_log");
+         k.chain_late = try k.batch.function("fn_gdn_rows_late");
+         k.lanes_keep = try k.batch.function("fn_gdn_lanes_keep");
+diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
+index 0e4e285..7561f7a 100644
+--- a/zig/src/families/flashnext/cuda_batch_state.zig
++++ b/zig/src/families/flashnext/cuda_batch_state.zig
+@@ -67,6 +67,10 @@ pub const chain_tpr_smem: u32 = 2 * 16 * (3 * 128 * 4 + 16);
+ pub const gdn_fused_smem: u32 = chain_tpr_smem + 2 * 16 * 128 * 4 + 16 * 2 * 128 * 4 + 16 * 4;
+ /// fn_gdn_fused's block: 256 chain threads and 128 producer threads.
+ pub const gdn_fused_threads: u32 = 384;
++/// fn_gdn_wy's shared memory (gdn_wy::SMEM): two buffer sets of 16-row chunks and the producers' scratch.
++pub const gdn_wy_smem: u32 = 90176;
++/// fn_gdn_wy's block: 256 consumer threads (the state) and 256 producer threads (the chunks' inputs).
++pub const gdn_wy_threads: u32 = 512;
+ /// Pairs an expert item takes: the core rows kernel's tile.
+ const rows_tile: usize = cuda.experts.RowsExperts.tile;
+ const plan_small: usize = cuda.grouped.small;
+diff --git a/zig/src/families/flashnext/cuda_disk.zig b/zig/src/families/flashnext/cuda_disk.zig
+index c7a4f99..2271ba2 100644
+--- a/zig/src/families/flashnext/cuda_disk.zig
++++ b/zig/src/families/flashnext/cuda_disk.zig
+@@ -170,6 +170,7 @@ pub fn policyOf(c: anytype) [13]u64 {
+     grids.update(std.mem.asBytes(&k.native_lane.prompt_sms)); // a BF16 prompt tile runs over half these SMs' worth
+     grids.update(std.mem.asBytes(&f.mx_min_n)); // TF_FLASHNEXT_PROMPT_MX128: the MXFP8 projections on the relaxed prompt tile
+     if (f.shared_mx) grids.update("shared_mx"); // TF_FLASHNEXT_PROMPT_SHARED_MX; off leaves the key as it was
++    if (f.gdn_wy) grids.update("gdn_wy"); // TF_FLASHNEXT_GDN_WY; off leaves the key as it was
+     if (@import("cuda_prompt_knobs.zig").qsaTc()) grids.update("qsa_tc"); // TF_FLASHNEXT_QSA_TC; off leaves the key as it was
+     return .{
+         // TF_FLASHNEXT_CHUNK_SOLO and _CHUNK as resolved: a pass's rows alone, and beside a decoding stream
+diff --git a/zig/src/families/flashnext/cuda_gdn_fused.zig b/zig/src/families/flashnext/cuda_gdn_fused.zig
+index afa299d..3af66d9 100644
+--- a/zig/src/families/flashnext/cuda_gdn_fused.zig
++++ b/zig/src/families/flashnext/cuda_gdn_fused.zig
+@@ -35,6 +35,18 @@ pub fn launch(f: cuda.Function, stream: cuda.Stream, in: In, rows: usize, out: u
+     try cuda.launch.launch(f, .{ .grid = .{ .x = in.heads.nv }, .block = .{ .x = parts.gdn_fused_threads }, .shared = parts.gdn_fused_smem }, stream, &a);
+ }
+ 
++/// fn_gdn_wy (flashnext_gdn_wy.cuh) over `rows` rows, whole heads and no cache marks: out and xs, the state as fn_gdn_fused takes and leaves it.
++pub fn launchWy(f: cuda.Function, stream: cuda.Stream, in: In, rows: usize, out: u64, xs: u64) !void {
++    var a: cuda.Args = .{};
++    for ([_]u64{ in.proj, in.conv, in.cw, in.a_log, in.dt, in.state, in.state_out }) |v| a.add(v);
++    a.add(@as(c_int, @intCast(rows)));
++    a.add(in.norm);
++    a.add(eps);
++    for ([_]u64{ out, xs, 0 }) |v| a.add(v); // no fp32 readouts kept
++    std.debug.assert(in.heads.nv == gdn.nv and in.cuts[0].row == 0 and in.cuts[1].row == 0);
++    try cuda.launch.launch(f, .{ .grid = .{ .x = in.heads.nv }, .block = .{ .x = parts.gdn_wy_threads }, .shared = parts.gdn_wy_smem }, stream, &a);
++}
++
+ /// fn_gdn_norm over `rows` readouts ys: the gated norm into out, its sums into xs.
+ pub fn norm(f: cuda.Function, stream: cuda.Stream, ys: u64, proj: u64, norm_w: u64, out: u64, xs: u64, rows: usize, heads: Heads) !void {
+     var b: cuda.Args = .{};
+diff --git a/zig/src/families/flashnext/cuda_prompt_knobs.zig b/zig/src/families/flashnext/cuda_prompt_knobs.zig
+index 353e328..554b7a9 100644
+--- a/zig/src/families/flashnext/cuda_prompt_knobs.zig
++++ b/zig/src/families/flashnext/cuda_prompt_knobs.zig
+@@ -22,6 +22,16 @@ pub fn qsaTc() bool {
+     return std.mem.eql(u8, std.mem.span(v), "1");
+ }
+ 
++/// TF_FLASHNEXT_GDN_WY=1: prompt passes of 128 rows or more run the DeltaNet recurrence chunkwise (fn_gdn_wy, flashnext_gdn_wy.cuh,
++/// 16-row chunks in the WY form on bf16 tensor cores). Not the same bits as fn_gdn_fused: another order of sums. Off by default.
++pub fn gdnWy() bool {
++    const v = std.c.getenv("TF_FLASHNEXT_GDN_WY") orelse return false;
++    return std.mem.eql(u8, std.mem.span(v), "1");
++}
++
++/// The fewest rows of a pass that take fn_gdn_wy (shorter passes keep the sequential kernel).
++pub const gdn_wy_min_rows: usize = 128;
++
+ test "unset, the MXFP8 projections of 1,024 columns or more take the prompt tile" {
+     if (std.c.getenv("TF_FLASHNEXT_PROMPT_MX128") == null) try std.testing.expectEqual(@as(usize, 1024), mx128MinN());
+ }
