@@ -5,6 +5,14 @@ Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:
 
 ## Unreleased
 
+**2026-11-30: `start.sh` refuses `CHECKPOINT=int4`.**
+[issue #98](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/issues/98) by
+[simo2409](https://github.com/simo2409): TensorFold 1.2.7's Flash Next CUDA engine has no INT4 path (the README says so),
+but `start.sh` still accepted `CHECKPOINT=int4` and started a ~122 GiB download, which failed on the pinned azampatti
+revision (`14642741`, no longer on Hugging Face) and, on the re-uploaded `main` (`quant_method: gptq`), is refused by the
+engine anyway. `start.sh` now stops at once with a message. `scripts/config.sh` and `scripts/prepare.sh` are unchanged,
+so running `scripts/prepare.sh` directly with `CHECKPOINT=int4` still downloads. Test: `tools/test_int4_refused.py` (offline).
+
 **2026-11-18: `scripts/harden.sh` (new) cuts the NGC base's unused ballast into its own image tag, opt-in.**
 [issue #77](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/issues/77) by
 [MimiTechAi](https://github.com/MimiTechAi) reported 28 CRITICAL and 628 HIGH from a scan of the image and brought a
