@@ -1,9 +1,12 @@
 # Changelog
 
 Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:v1.2.7-93a2e93`, built by
-`scripts/prepare.sh` from TensorFold v1.2.7 (`93a2e93e`) plus `patches/` (0001 to 0013).
+`scripts/prepare.sh` from TensorFold v1.2.7 (`93a2e93e`) plus `patches/` (0001 to 0014).
 
 ## Unreleased
+
+**Patch 0014 adds optional Flash Next CUDA MTP draft vocabularies.** `DRAFT_VOCAB=nl` selects the bundled
+84,767-ID Dutch list, `DRAFT_VOCAB=/path/to/ids.txt` mounts a custom list read-only, and the default uses the embedded IDs.
 
 **2026-11-30: patch 0013: opt-in bf16 MoE slots (`TF_FLASHNEXT_MOE_B16=1`, default off).**
 The prompt passes' MoE down kernels write every expert's fp32 output row (315 MB a 3,072-row layer) and the hyper-connection

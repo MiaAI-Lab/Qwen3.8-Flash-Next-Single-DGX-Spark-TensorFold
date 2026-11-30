@@ -198,6 +198,8 @@ KV_DTYPE="${KV_DTYPE:-fp8}"
 MAX_TOKENS="${MAX_TOKENS:-32768}"
 THINKING="${THINKING:-1}"
 DRAFTS="${DRAFTS:-1}"
+# Flash Next CUDA MTP draft vocabulary: embedded default, a bundled preset, or a host file.
+DRAFT_VOCAB="${DRAFT_VOCAB:-default}"
 # Sampling defaults (a request's own values win). The Zig server honours these flags.
 TEMPERATURE="${TEMPERATURE:-1.0}"
 TOP_P="${TOP_P:-0.95}"

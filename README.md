@@ -195,6 +195,20 @@ Check which checkpoint is running with `docker inspect -f '{{.Config.Cmd}}' qwen
 prints what a start would do (the model, the memory it needs and the docker command) without stopping or starting anything. To serve a different model directory of the same
 format, set `MODEL_ID` (and `MODEL_REVISION`, or leave it empty for the latest) instead of `CHECKPOINT`. A `MODEL_ID` set by hand takes no preset revision pin.
 
+## Draft vocabulary (opt-in)
+
+`DRAFT_VOCAB=nl ./start.sh restart` selects the bundled [Dutch MTP vocabulary](data/nl/draft_vocab_nl.txt).
+Use `DRAFT_VOCAB=default` for the embedded vocabulary or set `DRAFT_VOCAB` to a host file (absolute or relative to this repository).
+Use decimal token IDs for the checkpoint's tokenizer, separated by whitespace or commas. TensorFold sorts and deduplicates IDs,
+skips IDs at or above the vocabulary size, and rejects malformed files or files with no usable IDs. The launcher bind-mounts the
+file read-only and sets `TENSORFOLD_DRAFT_VOCAB` in the container. `PREPARE=0` requires an image already built with the current patches.
+
+The Dutch list adds 5,176 IDs to all 79,591 embedded default IDs. The additions are the most frequent missing IDs needed to reach
+99.5% token coverage in a training split of the [Dutch Wikipedia 20231101 shard](https://huggingface.co/datasets/wikimedia/wikipedia/blob/b04c8d1ceb2f5cd4588862100d08de323dccfbaa/20231101.nl/train-00000-of-00006.parquet),
+tokenized with the pinned [Vontra tokenizer](https://huggingface.co/Vontra/Qwen3.8-Flash-Next-MLX-4bit-MTP/blob/2b170fa6309d5d1ee380b35636075fac7945f286/tokenizer.json).
+The unchanged 84,767-ID file is from [PR #20](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/pull/20),
+SHA-256 `f4d4b6fc44589004fd310951548ae21570508c0a42527a7bf8ebe5946dd03b15`.
+
 ## ABLIT (opt-in)
 
 `ABLIT=1` serves NVIDIA's FP4 checkpoint with [drowzeys's Keys "house-qsa" abliteration overlay](https://huggingface.co/drowzeys/keys-Qwen3.8-Flash-Next-NVFP4-FP4-QAD-house-qsa-L3-47)
@@ -427,6 +441,7 @@ Every setting lives in [`scripts/config.sh`](scripts/config.sh). Override it fro
 | `PARALLEL` | `5` | requests decoded together. One that would not fit (prompt plus `max_tokens`) is refused |
 | `CONTEXT` | `262144` | prompt + reply window; 262,144 is the maximum (this engine has no YaRN extension) |
 | `DRAFTS` | `1` | MTP drafts; `0` passes `--no-drafts` |
+| `DRAFT_VOCAB` | `default` | embedded MTP vocabulary, `nl` for Dutch, or a path to a host token-ID file |
 | `TEMPERATURE` / `TOP_P` / `TOP_K` | `1.0` / `0.95` / `20` | default sampling; a request's own values win |
 | `THINKING` | `1` | think before answering; `0` passes `--no-thinking` |
 | `MAX_TOKENS` | `32768` | the reply budget when a request sets none |
