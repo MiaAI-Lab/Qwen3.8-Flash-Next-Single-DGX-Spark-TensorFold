@@ -224,6 +224,24 @@ is active with `docker inspect -f '{{.Config.Cmd}}' qwen38-flash-next-tf`: the p
 numbers (refusal32 32/32 on a thinking-off run of their TensorFold recipe) are theirs, not measured here. The edit changes the weights, so replies differ from the stock checkpoint's: the byte-identical
 checks in this repository compare a build against itself, not `ABLIT=1` against `ABLIT=0`.
 
+### ABLIT=2 (stock and abliterated from one server)
+
+`ABLIT=2` serves both models at once from the stock checkpoint. The stock model stays `SERVED_NAME`, unchanged, and the
+same house-qsa abliteration as `ABLIT=1` becomes `SERVED_NAME-abliterated`, so each request picks one by the `model` it
+names. Patches `0014` to `0016` do the work, and [docs/ablation.md](docs/ablation.md) explains how, with the settings and
+the directions file format.
+
+It downloads nothing that `ABLIT=1` doesn't. `prepare.sh` fetches the same gated overlay at the same revision, so it needs
+the same `HF_TOKEN`, and recovers a 246,192-byte directions file from its sidecar with `tools/ablate_from_overlay.py`
+inside the image, which takes about 4 minutes on the CPU, once. `prepare.sh` and `start.sh` both check that file against
+`ABLIT_DIRECTIONS_SHA256`, and after its smoke test `start.sh` runs `tools/verify_ablate.py` on the stock id and each identity.
+
+```bash
+ABLIT=2 ./start.sh restart
+```
+
+Like `ABLIT=1`, it answers anyone who can reach the port unless `TENSORFOLD_API_KEY` is set.
+
 ## Images and video
 
 The model's own vision tower (27 layers, 0.84 GiB, from the same checkpoint) turns images into tokens. The engine
@@ -322,6 +340,7 @@ the docker command and changes nothing.
 3. The checkpoint, at the pinned revision.
 4. A check that it is a `qwen4_exp` ModelOpt NVFP4 checkpoint and every shard present.
 5. With `ABLIT=1` only: the overlay's sidecar from Hugging Face, and the checkpoint folder with it grafted in ([ABLIT](#ablit-opt-in)).
+6. With `ABLIT=2` only: the same sidecar and its lambdas, and the directions file recovered from them, checked against `ABLIT_DIRECTIONS_SHA256`.
 
 ```bash
 scripts/prepare.sh
@@ -462,7 +481,8 @@ Every setting lives in [`scripts/config.sh`](scripts/config.sh). Override it fro
 | `TF_FLASHNEXT_HEAD_KV` | unset | `fp8` keeps the MTP head's own cache in fp8 under `KV_DTYPE=fp8`; unset, it stays bf16 while the stream fits its charge (patch 0003) |
 | `CHECKPOINT` | `nvfp4` | `nvfp4` serves `nvidia/Qwen3.8-Flash-Next-FP4-Local`. `int4` is not supported on this branch. `MODEL_ID` / `MODEL_REVISION` override the model |
 | `MODEL_REVISION` | `b9ce18a6…` | the checkpoint commit this recipe serves |
-| `ABLIT` | `0` | `1` serves the checkpoint with drowzeys's Keys house-qsa abliteration overlay ([above](#ablit-opt-in)); gated, needs `HF_TOKEN`. Only with `CHECKPOINT=nvfp4` at the pinned revision |
+| `ABLIT` | `0` | `1` serves the checkpoint with drowzeys's Keys house-qsa abliteration overlay ([above](#ablit-opt-in)); gated, needs `HF_TOKEN`. `2` serves the stock model and the same abliteration as `SERVED_NAME-abliterated`, per request ([above](#ablit2-stock-and-abliterated-from-one-server)). Only with `CHECKPOINT=nvfp4` at the pinned revision |
+| `ABLIT_DIRECTIONS_SHA256` | `f5941a3b…` | the SHA-256 of `ABLIT=2`'s directions file, which `prepare.sh` recovers from the `ABLIT=1` overlay's sidecar and `prepare.sh` and `start.sh` check |
 
 KV is fp8 (or bf16). The NVIDIA checkpoint's NVFP4 n-gram table (26.8 GiB) is read from disk by the host
 (`TF_FLASHNEXT_GATHER_READ=pread` by default, with read-ahead of the next prompt chunk; `TF_FLASHNEXT_WARM_AHEAD=0` turns that off).
@@ -534,6 +554,9 @@ Drafted replies are still checked: a drafted reply matches `"draft": false`.
 | `0011` | opt-in: the DeltaNet (GDN) recurrence of prompt passes chunkwise in the WY form (`fn_gdn_wy`: 16-row chunks, bf16 tensor cores with fp32 accumulation and hi/lo operands, the triangular solve and the decays in fp32, producer and consumer warps), 2.2-2.5x the sequential kernel, about +3% to +7% prefill at 16k and 64k tokens. Not bit-exact (the layer's outputs differ from the sequential kernel by bf16 rounding flips): `TF_FLASHNEXT_GDN_WY=1` turns it on, default `0` |
 | `0012` | the next prompt chunk's n-gram file hints (`TF_FLASHNEXT_WARM_AHEAD`) run on a helper thread that the chunk's step joins when its pass is done, instead of a 120-160 ms host gap before every full chunk, +6% prefill at 16k tokens on fresh prompts. Same bits; `TF_FLASHNEXT_WARM_ASYNC=0` restores the synchronous hints |
 | `0013` | opt-in: the MoE slots in bf16 (`tf_nvfp4_tile_down_b16`, the MXFP8 shared down's bf16 launches and `fn_hc_writeback_*_b16` halve the bytes the down kernels write and the write-back reads; passes under 256 rows keep fp32 and round on read, so a row's bits do not depend on its pass). About +4% prefill. Changes the numbers: `TF_FLASHNEXT_MOE_B16=1` turns it on, default `0` |
+| `0014` | per-request abliteration. A request whose `model` names an identity gets its directions subtracted from the residual-stream writers' outputs (`self_attn.o_proj`, `linear_attn.out_proj`, the shared expert's down projection) on its rows only, in the same decode round as everyone else. A pass with no such row launches nothing extra, one with such a row keeps its MoE slots in fp32 under `TF_FLASHNEXT_MOE_B16=1`, and each identity's prompt states are cached under a key of their own |
+| `0015` | identities as data. Up to 32 `id=file` entries in `TENSORFOLD_IDENTITIES`, each listed in `/v1/models`. The server refuses a malformed list, a repeated id or an id that is `--name` or an alias, and refuses to start when the engine cannot apply them |
+| `0016` | per-layer identities. A file edits only the layers it lists, each with a direction, a strength and an optional row rescale, which is the form of an overlay baked as `W' = D (W - lam v v^T W)` and of `ABLIT=2`'s file |
 
 The v1.1.4 build carried seventeen patches. v1.2.7 has most of the rest itself, and the recipe sets its switches for them in `scripts/config.sh`:
 
@@ -564,6 +587,7 @@ Whether the pieces that were not ported still matter is a measurement of the v1.
 | `tools/prompt_reuse.py` | a resumed prompt matches a fresh one |
 | `tools/bench.py` | prefill at 8k-128k and a short decode |
 | `tools/bench_streams.py` | decode at 1 to 5 concurrent requests (prose and code, with TTFT) and prefill 4k to 128k, median of 3 |
+| `tools/verify_ablate.py [model id ...]` | with identities, each id resumes only its own prompt state (under 10% cold, at least 90% of a ~12k-token prompt the second time, same greedy reply), and stock and identity requests decoded in the same rounds equal their one-at-a-time replies. `start.sh` runs it when identities are listed |
 | `tools/context_boundary.py --context N` | a prompt plus reply that fills `--context` succeeds; one token over is refused (HTTP 400, or an error in the stream). Authored by [321sssrt-bit](https://github.com/321sssrt-bit) |
 
 ## Repository layout
@@ -611,6 +635,8 @@ covers this repository's scripts only.
   MIT License like the rest of `patches/`.
   Several of the v1.1.4 build's patches (0004 to 0017) are now part of TensorFold v1.2.7 in upstream's own form; upstream credits MiaAI-Lab for the K32
   expert staging it adapted from patch 0014.
+- **Patches 0014 to 0016 (per-request identities, `ABLIT=2`):** by [Loke-60000](https://github.com/Loke-60000) in
+  [#87](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/pull/87), MIT License like the rest of `patches/`.
 - **Earlier db281878 series** (on `main`): free after drain and admission reclaim (patch 0029) and image prompts in the prompt cache (patch 0030) by [tempeste](https://github.com/tempeste), now built
   into TensorFold v1.1.4; sliced fills one at a time (patch 0021) by [BadAd84](https://github.com/BadAd84) (PR #53).
 - **Model:** [Qwen3.8 Flash Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) by the Qwen team (Alibaba).

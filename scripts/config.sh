@@ -45,18 +45,25 @@ MODEL_REVISION="${MODEL_REVISION:-}"
 # export HF_TOKEN or `hf auth login` with that account. It only fits the nvfp4 checkpoint at the revision it was made from. The model has had safety
 # refusals removed. Its author's own checks (refusal32 32/32) ran on the vLLM/TensorFold recipe, not on this build: validate it here (tools/exact.py,
 # tools/needle.py) before relying on it.
+# ABLIT=2 serves the same house-qsa abliteration per request instead (patches 0014 to 0016, see docs/ablation.md). The stock model stays
+# SERVED_NAME, unchanged, and the abliterated one is SERVED_NAME-abliterated, both from the stock weights. It downloads nothing new, because
+# prepare.sh recovers its 246,192-byte directions file from the same overlay revision as ABLIT=1 (so the same HF token) with
+# tools/ablate_from_overlay.py inside the image, and prepare.sh and start.sh check it against ABLIT_DIRECTIONS_SHA256. start.sh checks each
+# identity with tools/verify_ablate.py after its smoke test. A TENSORFOLD_IDENTITIES of your own takes precedence.
 ABLIT="${ABLIT:-0}"
-[[ "$ABLIT" =~ ^[01]$ ]] || { echo "ABLIT must be 0 or 1, not $ABLIT" >&2; exit 1; }
+[[ "$ABLIT" =~ ^[012]$ ]] || { echo "ABLIT must be 0, 1 or 2, not $ABLIT" >&2; exit 1; }
+ABLIT_DIRECTIONS_SHA256="${ABLIT_DIRECTIONS_SHA256:-f5941a3b085e340c4e3bb94319b7a76367fe0130e24f30a2013d9767a75978dc}"
 ABLIT_ID=drowzeys/keys-Qwen3.8-Flash-Next-NVFP4-FP4-QAD-house-qsa-L3-47
 ABLIT_REVISION="${ABLIT_REVISION:-c44f5b92ee3d307b82aab1c55f4cc4ae1d440344}"
 ABLIT_SIDECAR=fp4-local/house-qsa-oproj-mxfp8-L3-47.safetensors
+ABLIT_LAMBDAS=fp4-local/HOUSE_QSA_MXFP8.json                       # each edited layer's lambda, for ABLIT=2's directions file
 ABLIT_STOCK_REVISION=b9ce18a6887e18c089fdea8509a33e63429a3300     # the nvidia/Qwen3.8-Flash-Next-FP4-Local snapshot the sidecar was made from
-if [[ "$ABLIT" == 1 ]]; then
+if [[ "$ABLIT" != 0 ]]; then
   if [[ "$CHECKPOINT" != nvfp4 || "$_pin" != 1 || "$MODEL_REVISION" != "$ABLIT_STOCK_REVISION" ]]; then
-    echo "ABLIT=1 grafts onto nvidia/Qwen3.8-Flash-Next-FP4-Local @ ${ABLIT_STOCK_REVISION:0:8} (CHECKPOINT=nvfp4, no MODEL_ID or MODEL_REVISION of your own)" >&2
+    echo "ABLIT=$ABLIT fits nvidia/Qwen3.8-Flash-Next-FP4-Local @ ${ABLIT_STOCK_REVISION:0:8} only (CHECKPOINT=nvfp4, no MODEL_ID or MODEL_REVISION of your own)" >&2
     exit 1
   fi
-  QUANT_LABEL+=" + Keys house-qsa ablit"
+  [[ "$ABLIT" != 1 ]] || QUANT_LABEL+=" + Keys house-qsa ablit"
 fi
 unset _pin
 
@@ -109,6 +116,8 @@ prebuilt_image() {
 CONTAINER_NAME="${CONTAINER_NAME:-qwen38-flash-next-tf}"
 
 SERVED_NAME="${SERVED_NAME:-Qwen3.8-Flash-Next}"
+ABLIT_DIRECTIONS_SUB="tensorfold-qwen38/ablit-directions-${MODEL_REVISION:0:8}-${ABLIT_REVISION:0:8}.safetensors"   # under HF_CACHE
+[[ "$ABLIT" != 2 || -n "${TENSORFOLD_IDENTITIES:-}" ]] || export TENSORFOLD_IDENTITIES="$SERVED_NAME-abliterated=/root/.cache/huggingface/$ABLIT_DIRECTIONS_SUB"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"
 # Native window 262,144; the Flash Next CUDA engine of TensorFold 1.2.7 has no YaRN extension (it refuses a legacy rope_scaling), so this is also the maximum.
@@ -288,6 +297,7 @@ prepared_state() {
   hash=$(image_hash)
   label=$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null || echo missing)
   rev=$(snapshot_rev)
-  [[ "$ABLIT" != 1 ]] || extra=" ablit=$ABLIT_ID@$ABLIT_REVISION"
+  [[ "$ABLIT" == 0 ]] || extra=" ablit=$ABLIT_ID@$ABLIT_REVISION"
+  [[ "$ABLIT" != 2 ]] || extra+=" directions=${ABLIT_DIRECTIONS_SHA256:0:12}"
   echo "model=$MODEL_ID@$rev image=$label patches=$hash$extra"
 }
