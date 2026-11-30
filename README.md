@@ -61,6 +61,7 @@ is unchanged.
 > v1.3.5 (2026-11-26) prefills the same (2,388 / 2,532 / 2,379 tok/s) and decodes the same, and its boot-checked copy window
 > (`TF_FLASHNEXT_WINDOW_CHECK=1`, now the recipe's default) makes one stream repeating a ~1,900-token text 25% faster (314 to 392 tok/s).
 > v1.3.6 (2026-11-27) prefills the same (2,386 / 2,532 / 2,385 tok/s), decodes the same and copies the same (393 tok/s), with the same replies.
+> v1.3.7 with patches `0002` to `0005`, `0007` and `0008` and the current defaults (2026-11-30, `tools/bench_streams.py`, `VISION=1`, `CONTEXT=262144`, `PARALLEL=5`, `fp8` KV) decodes prose **58.1 / 162.0 / 239.5 tok/s** and code **49.4 / 137.8 / 210.9 tok/s** at 1 / 3 / 5 streams, prefills **2,645 / 2,666 / 2,522 tok/s** at 4k / 31k / 126k tokens, and runs the 199,730-token needle prefill in **85.22 s**.
 
 Numbers for the default checkpoint, **`nvidia/Qwen3.8-Flash-Next-FP4-Local`** (NVIDIA's QAD FP4 export), as `./start.sh` served it: 262,144-token
 window, 5 requests at once, fp8 KV, vision on, MTP drafts, TensorFold v1.1.4 with patches `0001` to `0017`. One DGX Spark (GB10), measured with
@@ -123,10 +124,10 @@ The Python numbers come from an earlier run with its own settings, so read these
 
 ### Checks
 
-On the v1.3.7 build with patches `0002` to `0005`, `0007` and `0008` (2026-11-29, one Spark, `VISION=0`, `CONTEXT=65536`, `PARALLEL=5`, `VIDEO=0`, all recipe defaults on): `zig build test-cuda-host` (524/524 steps,
-0 failed), `zig build compile-cuda-tests`, `scripts/prepare.sh` (`fatbins native video`), the `scripts/harden.sh` boot gate, boot window self-check (1,176/1,176 widths 1–48), `tools/exact.py` (538 drafts accepted), `tools/exact.py --pad 3000` (555 drafts accepted), `tools/toolcheck.py` 3/3, and `tools/prompt_reuse.py 30000` (31,557 tokens cold in 12.35 s, follow-ups worst 99.3%) all pass. Upstream v1.3.7
+On the v1.3.7 build with patches `0002` to `0005`, `0007` and `0008` (2026-11-30, one Spark, `./start.sh` defaults: `VISION=1`, `CONTEXT=262144`, `PARALLEL=5`, `fp8` KV, `VIDEO=0`): `zig build test-cuda-host` (524/524 steps,
+0 failed), `zig build compile-cuda-tests`, `scripts/prepare.sh` (`fatbins native video`), the `scripts/harden.sh` boot gate, boot window self-check (1,176/1,176 widths 1–48), `tools/exact.py` (538 drafts accepted), `tools/exact.py --pad 3000` (555 drafts accepted), `tools/toolcheck.py` 3/3, `tools/visioncheck.py`, `tools/prompt_reuse.py 30000` (31,557 tokens cold in 12.22 s, follow-ups worst 99.3%), `tools/needle.py` (199,730 tokens, needle at 60%, prefill 85.22 s, found yes), `tools/context_boundary.py --context 262144` (16 checks), and `tools/bench_streams.py` (prose 1..5: 58.1 / 113.0 / 162.0 / 205.5 / 239.5 tok/s; code 1..5: 49.4 / 95.5 / 137.8 / 176.4 / 210.9 tok/s; prefill 4k..126k: 2,645 / 2,650 / 2,678 / 2,666 / 2,615 / 2,522 tok/s) all pass. Upstream v1.3.7
 fixes `TF_FLASHNEXT_PREFILL_MTP_LEAN=1` ([TensorFold#5358](https://github.com/ashhart/TensorFold/pull/5358), closing
-[TensorFold#5332](https://github.com/ashhart/TensorFold/issues/5332)), so patch `0006` is retired and `TF_FLASHNEXT_PREFILL_MTP_LEAN=1` stays on. Not yet re-run on v1.3.7: `tools/visioncheck.py`, the 200k needle, and `tools/context_boundary.py`.
+[TensorFold#5332](https://github.com/ashhart/TensorFold/issues/5332)), so patch `0006` is retired and `TF_FLASHNEXT_PREFILL_MTP_LEAN=1` stays on. A 6-arm per-knob A/B on `v1.3.7` (with cool and warm `0/0/0` baselines flanking the runs) confirms `TF_FLASHNEXT_PDL=1`, `TF_FLASHNEXT_FUSED_SPLIT=1`, and `TF_FLASHNEXT_ATTN_LANES=1` stay on together (+3.4% prose / +3.8% code at 5 streams vs warm `0/0/0`, prefill level within 0.3%).
 
 On the v1.3.6 build with patches `0002` to `0005` (2026-11-27, one Spark, the defaults, `VIDEO=0`): `zig build test-cuda-host` (510/510 steps,
 9,818 passed, 52 skipped) and `compile-cuda-tests`, and `tools/exact.py` on ten fresh servers (v1.3.6 with and without
