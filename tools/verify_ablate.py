@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Per-request abliteration (patches 0006 to 0008), against a running server.
+"""Per-request abliteration (patches 0014 to 0016), against a running server.
 
 Usage: tools/verify_ablate.py [model id ...]   (default: SERVED_NAME and SERVED_NAME-abliterated; API_URL / PORT / API_KEY as
        in client.py, CONTAINER for the prompt-cache log lines)

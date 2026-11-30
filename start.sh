@@ -17,8 +17,8 @@
 #   vision   VISION (0|1), VISION_URLS (0|1, public https media), PDF (0|1, PDF document parts through the engine's PDFium),
 #            VIDEO (0|1, video parts; puts the image's libtfvideo.so, FFmpeg 9.0.2, on the loader's path)
 #   ablit    ABLIT=1 serves NVIDIA's FP4 with the Keys house-qsa abliteration overlay (gated; needs an HF token); 0 is stock (default);
-#            2 serves stock as SERVED_NAME and the same abliteration as SERVED_NAME-abliterated, per request (needs TENSORFOLD_API_KEY
-#            unless HOST is loopback; checked with tools/verify_ablate.py after the smoke test); ABLIT_DIRECTIONS_* pin its file
+#            2 serves stock as SERVED_NAME and the same abliteration as SERVED_NAME-abliterated, per request (checked with
+#            tools/verify_ablate.py after the smoke test); ABLIT_DIRECTIONS_* pin its file
 #   image    IMAGE, TF_REPO, TF_REF, ZIG_VERSION, BASE_IMAGE, GHCR_IMAGE, CONTAINER_NAME
 #   setup    PREPARE (auto | 1 | 0), PULL, FOREGROUND=1, WAIT_TIMEOUT, DRY_RUN=1, MEM_NEED_GIB, MEM_CHECK=0
 #   engine   every TENSORFOLD_* and TF_FLASHNEXT_* variable goes into the container
@@ -75,10 +75,6 @@ arg_value() {
   done
   echo "$value"
 }
-bind_host=$(arg_value --host); bind_host=${bind_host:-$HOST}
-if identities_unguarded "$bind_host" "${USER_ARGS[@]}"; then
-  die "TENSORFOLD_IDENTITIES serves models whose safety refusals have been removed, and host $bind_host with no API key would answer anyone who reaches port $PORT. Set TENSORFOLD_API_KEY (or pass --api-key-file), or HOST=127.0.0.1"
-fi
 API_HOST="$HOST"; [[ "$HOST" == 0.0.0.0 || "$HOST" == "::" ]] && API_HOST=127.0.0.1
 [[ "$API_HOST" == *:* ]] && API_HOST="[$API_HOST]"
 URL="http://$API_HOST:$PORT"

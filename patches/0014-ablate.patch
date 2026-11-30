@@ -39,14 +39,13 @@ index 0000000..9550560
 +    }
 +}
 diff --git a/zig/kernels/cuda/flashnext_batch.cu b/zig/kernels/cuda/flashnext_batch.cu
-index c52f183..6a7d3ad 100644
+index 4b3473d..df65cf2 100644
 --- a/zig/kernels/cuda/flashnext_batch.cu
 +++ b/zig/kernels/cuda/flashnext_batch.cu
-@@ -587,3 +587,5 @@ extern "C" __global__ void fn_ep_picks(const int* __restrict__ picks, int* __res
+@@ -590,3 +590,4 @@ extern "C" __global__ void fn_ep_picks(const int* __restrict__ picks, int* __res
  
- // The prompt GDN block in one kernel a value head (front, chain, gated norm; their bits), no fp32 rows through memory.
- #include "flashnext_gdn_fused.cuh"
-+
+ // The prompt GDN block chunkwise (WY form, TF_FLASHNEXT_GDN_WY): not the same bits, opt-in.
+ #include "flashnext_gdn_wy.cuh"
 +#include "flashnext_ablate.cuh"
 diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
 index 27e9551..bff4ca6 100644
@@ -266,10 +265,10 @@ index baff3bd..4b159c3 100644
              .grammar = spec.grammar,
 diff --git a/zig/src/families/flashnext/cuda_ablate.zig b/zig/src/families/flashnext/cuda_ablate.zig
 new file mode 100644
-index 0000000..d077e06
+index 0000000..0644d9b
 --- /dev/null
 +++ b/zig/src/families/flashnext/cuda_ablate.zig
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,170 @@
 +//! Per-request abliteration: a baked W' = W - R diag(lam) R^T W's output y - R diag(lam) R^T y, on the rows that ask.
 +const std = @import("std");
 +const cuda = @import("cuda");
@@ -387,7 +386,7 @@ index 0000000..d077e06
 +
 +/// Each row of a pass's `n` in the scratch's `who`: 1 where its lane's (or the lone sequence's) request asked.
 +pub fn stage(pass: anytype, n: usize) !void {
-+    if (pass.m.abl == null or !asked(pass)) return;
++    if (!corrects(pass)) return;
 +    if (pass.lanes.len == 0) return fill(pass, 0, n, pass.seq.ablate);
 +    var at: usize = 0;
 +    for (pass.lanes) |l| {
@@ -399,24 +398,23 @@ index 0000000..d077e06
 +/// The mixer's output in part, its K slices as the layer's write-back sums them, before that write-back.
 +pub fn mixer(pass: anytype, layer: usize) !void {
 +    const a = pass.m.abl orelse return;
-+    if (!asked(pass)) return;
++    if (!corrects(pass)) return;
 +    const s = pass.s;
 +    const sl = zs.slices(pass.zero_slices, s.cap, pass.rows, pass.out_slices);
 +    try a.apply(pass.k.ablate, pass.stream, layer, .attn, s.part, dims, sl.stride, sl.count, s.who, pass.rows);
 +}
 +
-+/// The shared expert's output before the router's weight: y's last slot, or where a write-back reads it in place.
++/// The shared expert's output before the router's weight: y's last slot, fp32 (bf16 slots are off while `corrects`).
 +pub fn shared(pass: anytype, layer: usize) !void {
 +    const a = pass.m.abl orelse return;
-+    if (!asked(pass)) return;
++    if (!corrects(pass)) return;
 +    const s = pass.s;
-+    // ponytail: shared_direct (patch 0016's in-place read, once ported) leaves y's slot unwritten
-+    if (@hasField(@TypeOf(pass.*), "shared_direct") and pass.shared_direct) return a.apply(pass.k.ablate, pass.stream, layer, .shared, s.shared_out, dims, 0, 1, s.who, pass.rows);
 +    try a.apply(pass.k.ablate, pass.stream, layer, .shared, s.y + (slots - 1) * dims * 4, slots * dims, 0, 1, s.who, pass.rows);
 +}
 +
 +/// Whether some row of the pass asks; none: no fill, no launch, the stock pass's work alone.
-+fn asked(pass: anytype) bool {
++pub fn corrects(pass: anytype) bool {
++    if (pass.m.abl == null) return false;
 +    if (pass.lanes.len == 0) return pass.seq.ablate;
 +    for (pass.lanes) |l| if (l.seq.ablate) return true;
 +    return false;
@@ -442,7 +440,7 @@ index 0000000..d077e06
 +    try std.testing.expectEqual(@as(?[]const u8, null), wanted());
 +}
 diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
-index 9a53515..63571af 100644
+index 95521cd..7bef7d1 100644
 --- a/zig/src/families/flashnext/cuda_batch.zig
 +++ b/zig/src/families/flashnext/cuda_batch.zig
 @@ -19,6 +19,7 @@ const moe_native = @import("cuda_moe_native.zig");
@@ -453,7 +451,18 @@ index 9a53515..63571af 100644
  
  const layers_n = wt.layers_n;
  const linear_n = wt.linear_n;
-@@ -491,6 +492,7 @@ pub fn Pass(comptime Tri: type) type {
+@@ -474,8 +475,9 @@ pub fn Pass(comptime Tri: type) type {
+             self.slots_b16 = false;
+             if (lw.native_experts) |*native| {
+                 // TF_FLASHNEXT_MOE_B16: a prompt pass's slots in bf16 when nothing else reads them and every writer can
++                // a non-stock row's shared-expert correction reads y's last slot as fp32
+                 self.slots_b16 = self.k.forms.moe_b16 and keep.moe_branch == 0 and self.hooks.moe_add == null and
+-                    self.m.pocket == null and moe_native.slotsB16(self, native, n);
++                    self.m.pocket == null and !ablate.corrects(self) and moe_native.slotsB16(self, native, n);
+                 return moe_native.run(self, native, n, pairs, plan);
+             }
+             if (n >= 64) {
+@@ -508,6 +510,7 @@ pub fn Pass(comptime Tri: type) type {
              @memset(pos, 0);
              for (0..blocks) |b| pos[4 * b] = @intCast(if (self.lanes.len > 0) self.lanes[b].pos else self.pos0 + b * att_rows);
              try self.upload(s.pos, std.mem.sliceAsBytes(pos));
@@ -461,7 +470,7 @@ index 9a53515..63571af 100644
              self.lanes_attn = batch_lanes.useAttn(self, n);
              if (self.lanes_attn) try batch_lanes.stageAttn(self);
              if (!self.prepared) try s.uploaded();
-@@ -557,6 +559,7 @@ pub fn Pass(comptime Tri: type) type {
+@@ -574,6 +577,7 @@ pub fn Pass(comptime Tri: type) type {
                  } else {
                      try self.attnBlockKeep(lw, wt.attnIndex(layer), keep);
                  }
@@ -469,7 +478,7 @@ index 9a53515..63571af 100644
                  if (keep.mix_branch != 0) try self.sumSlices(s.part, keep.mix_branch, true, n * dims, self.out_slices);
                  const sl = zs.slices(self.zero_slices, s.cap, n, self.out_slices);
                  self.zero_slices = false;
-@@ -568,6 +571,7 @@ pub fn Pass(comptime Tri: type) type {
+@@ -585,6 +589,7 @@ pub fn Pass(comptime Tri: type) type {
                      try self.readoutKeep(lw.mlp_hc, 0, n, keep.mlp_hc);
                  }
                  try self.moeBlockKeep(lw, keep);
@@ -477,7 +486,7 @@ index 9a53515..63571af 100644
                  try self.moeAdds(layer, keep);
                  self.pending = layer;
              }
-@@ -597,6 +601,7 @@ pub fn Pass(comptime Tri: type) type {
+@@ -614,6 +619,7 @@ pub fn Pass(comptime Tri: type) type {
  
  test "a pass's scratch at the dense cap stays near a gigabyte and a half" {
      _ = @import("cuda_paging_batch_test.zig");
@@ -486,10 +495,10 @@ index 9a53515..63571af 100644
      try std.testing.expect(Scratch.bytes(1, .{}) < Scratch.bytes(2, .{}));
      try std.testing.expect(Scratch.bytes(4096, .{ .lane_reduce = false }) < Scratch.bytes(4096, .{}));
 diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
-index 6783284..2c944a4 100644
+index c3b2b9d..cad3d4b 100644
 --- a/zig/src/families/flashnext/cuda_batch_kernels.zig
 +++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
-@@ -94,6 +94,7 @@ pub const Kernels = struct {
+@@ -104,6 +104,7 @@ pub const Kernels = struct {
      /// Each sparse row's top blocks (attention._select / _select_tiles), native.
      select: cuda.Function,
      select_lanes: cuda.Function,
@@ -497,19 +506,19 @@ index 6783284..2c944a4 100644
  
      pub fn load(d: *const cuda.Driver) !Kernels {
          if (!cuda.kernels.available) return error.BuiltWithoutKernels;
-@@ -136,6 +137,7 @@ pub const Kernels = struct {
+@@ -148,6 +149,7 @@ pub const Kernels = struct {
          k.shift = try k.batch.function("fn_shift_window");
          k.select = try k.batch.function("fn_qsa_select");
          k.select_lanes = try k.batch.function("fn_qsa_select_lanes");
 +        k.ablate = try k.batch.function("fn_ablate_rows");
          k.gdn = try Gdn.load(k.batch, "");
          k.gdn_h8 = try Gdn.load(k.batch, "_h8");
-         k.front_log = try k.batch.function("fn_gdn_front_log");
+         k.gdn_wy = null;
 diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
-index 3c06ccc..e1ca183 100644
+index 7561f7a..6202c50 100644
 --- a/zig/src/families/flashnext/cuda_batch_state.zig
 +++ b/zig/src/families/flashnext/cuda_batch_state.zig
-@@ -321,6 +321,7 @@ pub const Scratch = struct {
+@@ -331,6 +331,7 @@ pub const Scratch = struct {
      hc_part_bytes: usize = 0,
      inv: u64 = 0,
      dummy: u64 = 0,
@@ -517,8 +526,8 @@ index 3c06ccc..e1ca183 100644
      /// Pinned host copies of what a pass uploads (ids, positions, n-gram rows and sums), owned until the copies land.
      host: ?cuda.HostBuffer = null,
      /// The uploads from `host` and the event recorded after a pass's last one: the next pass waits before writing it.
-@@ -396,7 +397,7 @@ pub const Scratch = struct {
-         n += pairs * moe_w * 2 + pairs * dims * 4 + cap * dims * 2;
+@@ -412,7 +413,7 @@ pub const Scratch = struct {
+         if (cuda.experts_tile.fp4Env() != .off) n += fp4Rows(cap) / 2 + fp4Rows(cap) / 16 + @max(cap, pairs) * 4;
          n += cap * dims * 2 + cap * (dims / 32) * 4 + cap * wide * 2 + cap * dims * 2 + 4 * cap * dims * 4;
          n += cap * wide * 2 * 2 + cap * streams * 4 + vocab * 2 + head_rows * vocab + half * 4 + 4096;
 -        n += cap * dims * 4 + cap * pocket_stride * 4;
@@ -526,7 +535,7 @@ index 3c06ccc..e1ca183 100644
          n += cap * out_k * 4 + cap * dims * 6;
          return n;
      }
-@@ -489,6 +490,7 @@ pub const Scratch = struct {
+@@ -511,6 +512,7 @@ pub const Scratch = struct {
          try s.bufs.items[s.bufs.items.len - 1].uploadAsync(0, std.mem.sliceAsBytes(&inv), stream.handle);
          s.dummy = try s.add(gpa, d, 4096);
          try s.bufs.items[s.bufs.items.len - 1].fill8(0, stream.handle);
@@ -534,7 +543,7 @@ index 3c06ccc..e1ca183 100644
          try stream.synchronize();
          s.host = try cuda.HostBuffer.alloc(d, hostAt(cap)[5]);
          s.staging = .{ .q = .{ .stream = stream, .event = try cuda.Event.init(d, false) } };
-@@ -532,6 +534,7 @@ pub const SeqState = struct {
+@@ -554,6 +556,7 @@ pub const SeqState = struct {
      pg: @import("cuda_glue.zig").Pg = .{},
      /// The format of kc and vc (cuda_kv.zig): bf16 rows, or --kv-cache fp8's codes and scales.
      kv: @import("cuda_kv.zig").Kv = .bf16,
@@ -542,7 +551,7 @@ index 3c06ccc..e1ca183 100644
  };
  
  pub const scoreStride = sizes.scoreStride;
-@@ -553,6 +556,7 @@ pub const Model = struct {
+@@ -577,6 +580,7 @@ pub const Model = struct {
      ngram: *const ple.Ngram,
      /// The engine's own adds to the MoE outputs: a taught folder's pockets (null: none).
      pocket: ?MoeAdd = null,
@@ -551,7 +560,7 @@ index 3c06ccc..e1ca183 100644
  
  /// The rows' n-gram embeddings, gathered on a host thread while the GPU embeds and runs layer 0.
 diff --git a/zig/src/families/flashnext/cuda_disk.zig b/zig/src/families/flashnext/cuda_disk.zig
-index 9f3c66d..0983534 100644
+index 0351732..cf4b135 100644
 --- a/zig/src/families/flashnext/cuda_disk.zig
 +++ b/zig/src/families/flashnext/cuda_disk.zig
 @@ -144,9 +144,9 @@ pub fn Kept(comptime F: type) type {
@@ -568,7 +577,7 @@ index 9f3c66d..0983534 100644
  
          /// The native key extends with policyOf under this domain (native/cuda_disk.zig keptKey).
 diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
-index d3fb067..d4533a1 100644
+index dd6cbf1..49208f9 100644
 --- a/zig/src/families/flashnext/cuda_lanes.zig
 +++ b/zig/src/families/flashnext/cuda_lanes.zig
 @@ -98,6 +98,7 @@ pub fn Namespace(comptime Tri: type) type {
@@ -640,10 +649,10 @@ index f456722..1eba11f 100644
  }
  
 diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
-index 0f64844..2570970 100644
+index 8950b67..56793e4 100644
 --- a/zig/src/families/flashnext/cuda_prompt.zig
 +++ b/zig/src/families/flashnext/cuda_prompt.zig
-@@ -137,6 +137,7 @@ pub const Engine = struct {
+@@ -139,6 +139,7 @@ pub const Engine = struct {
      taught_rows: u64 = 0,
      /// The attention caches' format of every sequence this engine makes (--kv-cache); set before the first newSeq.
      kv: kv_format.Kv = .bf16,
@@ -651,7 +660,7 @@ index 0f64844..2570970 100644
  
      pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8) !*Engine {
          return initRank(gpa, io, driver, stream, model_dir, 1, 0);
-@@ -159,6 +160,7 @@ pub const Engine = struct {
+@@ -161,6 +162,7 @@ pub const Engine = struct {
          e.round_graph = .{};
          e.graphs = .{};
          e.kv = .bf16;
@@ -659,24 +668,24 @@ index 0f64844..2570970 100644
          errdefer for (e.layers[0..e.n_layers]) |*l| l.free(gpa);
          e.model_dir = try gpa.dupe(u8, model_dir);
          errdefer gpa.free(e.model_dir);
-@@ -232,6 +234,7 @@ pub const Engine = struct {
+@@ -240,6 +242,7 @@ pub const Engine = struct {
          if (e.batch_s) |*bs| bs.free(e.gpa);
          if (e.scores) |*b| b.free();
          e.batch_k.deinit();
 +        if (e.abl) |*a| a.deinit();
          e.ngram.deinit();
          for (e.layers[0..e.n_layers]) |*l| l.free(e.gpa);
-         e.head_q.free();
-@@ -273,7 +276,7 @@ pub const Engine = struct {
+         if (e.head2) |h2| h2.free(e.gpa);
+@@ -282,7 +285,7 @@ pub const Engine = struct {
      /// The resident weights a pass reads, with the taught layers' pockets.
      pub fn model(e: *Engine) batch.Model {
          const m = e.pockets.mask();
--        return .{ .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .collective = e.collective, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .ngram = &e.ngram, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null };
-+        return .{ .abl = if (e.abl) |*a| a else null, .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .collective = e.collective, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .ngram = &e.ngram, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null };
+-        return .{ .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .collective = e.collective, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .head2 = e.head2, .ngram = &e.ngram, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null };
++        return .{ .abl = if (e.abl) |*a| a else null, .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .collective = e.collective, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .head2 = e.head2, .ngram = &e.ngram, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null };
      }
  
      /// The weights a pass of streams that read the model as shipped reads (untaught): the pockets left out.
-@@ -501,12 +504,13 @@ pub const Seq = struct {
+@@ -510,12 +513,13 @@ pub const Seq = struct {
      cap: usize,
      /// The model as shipped: no learned neuron acts on its rows (a lesson writer's and its judge's reads).
      untaught: bool = false,

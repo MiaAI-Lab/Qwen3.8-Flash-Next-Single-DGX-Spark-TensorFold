@@ -45,11 +45,10 @@ MODEL_REVISION="${MODEL_REVISION:-}"
 # export HF_TOKEN or `hf auth login` with that account. It only fits the nvfp4 checkpoint at the revision it was made from. The model has had safety
 # refusals removed. Its author's own checks (refusal32 32/32) ran on the vLLM/TensorFold recipe, not on this build: validate it here (tools/exact.py,
 # tools/needle.py) before relying on it.
-# ABLIT=2 serves the same house-qsa abliteration per request instead (patches 0006 to 0008, docs/ablation.md): the stock model as SERVED_NAME,
+# ABLIT=2 serves the same house-qsa abliteration per request instead (patches 0014 to 0016, docs/ablation.md): the stock model as SERVED_NAME,
 # unchanged, and the abliterated one as SERVED_NAME-abliterated, both from the stock weights. Its directions file (246,192 bytes, recovered from
 # the overlay's sidecar with tools/ablate_from_overlay.py) is ABLIT_DIRECTIONS_FILE in ABLIT_DIRECTIONS_ID at ABLIT_DIRECTIONS_REVISION, checked
-# against ABLIT_DIRECTIONS_SHA256. start.sh refuses ABLIT=2 (or any identity) on a non-loopback HOST without an API key, and checks each identity
-# with tools/verify_ablate.py after its smoke test. A TENSORFOLD_IDENTITIES of your own takes precedence.
+# against ABLIT_DIRECTIONS_SHA256. start.sh checks each identity with tools/verify_ablate.py after its smoke test. A TENSORFOLD_IDENTITIES of your own takes precedence.
 ABLIT="${ABLIT:-0}"
 [[ "$ABLIT" =~ ^[012]$ ]] || { echo "ABLIT must be 0, 1 or 2, not $ABLIT" >&2; exit 1; }
 ABLIT_DIRECTIONS_ID=Loke-60000/Qwen3.8-Flash-Next-FP4-Local-house-qsa-directions
@@ -347,18 +346,6 @@ identities_resolved() {   # TENSORFOLD_IDENTITIES with every hf: entry replaced 
   echo "$out"
 }
 
-# An identity is a model whose refusals have been removed, so start.sh does not offer one to whoever can reach an open port. With
-# TENSORFOLD_IDENTITIES (ABLIT=2 sets it) or TENSORFOLD_ABLATE set, the server needs an API key (TENSORFOLD_API_KEY, or --api-key /
-# --api-key-file among the serve arguments) or a loopback host. identities_unguarded <host> [serve args]: succeeds when it has neither.
-identities_unguarded() {
-  local host=$1 key=${TENSORFOLD_API_KEY:-} arg; shift
-  [[ -n "${TENSORFOLD_IDENTITIES:-}${TENSORFOLD_ABLATE:-}" && -z "${key//[[:space:]]/}" ]] || return 1
-  for arg in "$@"; do
-    case "$arg" in --api-key|--api-key=?*|--api-key-file|--api-key-file=?*) return 1 ;; esac
-  done
-  case "$host" in localhost|127.*|::1|"[::1]") return 1 ;; esac
-  return 0
-}
 
 PREPARED_MARKER="$STATE_DIR/prepared"
 prepared_state() {

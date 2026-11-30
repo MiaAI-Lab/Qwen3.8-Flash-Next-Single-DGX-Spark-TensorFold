@@ -53,7 +53,7 @@ index 68a2a54..83c26bd 100644
      const float* __restrict__ lam = R + k * d + kind * k;
      float* row = y + static_cast<long long>(blockIdx.x) * row_stride;
 diff --git a/zig/src/families/flashnext/cuda_ablate.zig b/zig/src/families/flashnext/cuda_ablate.zig
-index 005247c..b116692 100644
+index 40d9e2b..49c1132 100644
 --- a/zig/src/families/flashnext/cuda_ablate.zig
 +++ b/zig/src/families/flashnext/cuda_ablate.zig
 @@ -8,17 +8,24 @@ const zs = @import("cuda_zero_slice.zig");
@@ -217,7 +217,7 @@ index 005247c..b116692 100644
          try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &args);
      }
  
-@@ -206,7 +275,7 @@ test "identities are refused at --tp 2 before anything loads, the legacy pair to
+@@ -210,7 +279,7 @@ test "identities are refused at --tp 2 before anything loads, the legacy pair to
  }
  
  test "a launch runs only at the layers and kinds an asking row's identity reaches" {
@@ -226,7 +226,7 @@ index 005247c..b116692 100644
      a.reach[0] = .{ ~@as(u64, 0) << 3, ~@as(u64, 0) << 3 };
      a.reach[1] = .{ 1 << 7, 0 };
      const Seq = struct { identity: u8 };
-@@ -222,3 +291,86 @@ test "a launch runs only at the layers and kinds an asking row's identity reache
+@@ -226,3 +295,86 @@ test "a launch runs only at the layers and kinds an asking row's identity reache
      try std.testing.expect(asked(&P{ .lanes = &.{}, .seq = .{ .identity = 1 } }, &a, 3, .shared));
      try std.testing.expect(!asked(&P{ .lanes = &.{}, .seq = .{ .identity = 3 } }, &a, 40, .attn));
  }

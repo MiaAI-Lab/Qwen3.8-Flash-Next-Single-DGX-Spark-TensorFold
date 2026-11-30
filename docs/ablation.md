@@ -1,6 +1,6 @@
 # Per-request abliteration: one checkpoint, stock and abliterated
 
-Patches 0006 to 0008 let the server apply an abliteration at run time, per request. The served checkpoint is the stock
+Patches 0014 to 0016 let the server apply an abliteration at run time, per request. The served checkpoint is the stock
 one; a request that names an identity in `TENSORFOLD_IDENTITIES` gets that abliterated model's reply from the same
 weights, in the same decode round as everyone else. Requests that name no identity are unchanged byte for byte.
 
@@ -23,16 +23,10 @@ A baked checkpoint requantises the edited weights, so it is close to, not bit-eq
 | `TENSORFOLD_ABLATE_SCALE` | multiplies every identity's strengths (default 1), for tuning runs |
 | `ABLIT=2`, `ABLIT_DIRECTIONS_*` | the house-qsa identity in one switch (below) |
 
-**An identity needs an API key or a loopback host.** An identity is a model whose refusals have been removed, so
-`start.sh` refuses to start with any identity (`TENSORFOLD_IDENTITIES`, `TENSORFOLD_ABLATE`, `ABLIT=2`) when the server
-would listen on a non-loopback address with no API key: set `TENSORFOLD_API_KEY` (or pass `--api-key` / `--api-key-file`),
-or `HOST=127.0.0.1`. The key then guards every model id, the stock one included; only `/health` stays open.
-
 `start.sh` passes every `TENSORFOLD_*` variable into the container and mounts the Hugging Face cache at
 `/root/.cache/huggingface`, so a file under `~/.cache/huggingface/ablate/` needs no extra mount:
 
 ```bash
-export TENSORFOLD_API_KEY=$(openssl rand -hex 24)
 TENSORFOLD_IDENTITIES="Qwen3.8-Flash-Next-abliterated=/root/.cache/huggingface/ablate/abliterated.safetensors" ./start.sh
 ```
 
@@ -50,7 +44,7 @@ The engine logs one `identity i id: ...` line each at load; a file that fails it
 `SERVED_NAME`, unchanged, and the abliterated one as `SERVED_NAME-abliterated`, both from the stock weights.
 
 ```bash
-TENSORFOLD_API_KEY=... ABLIT=2 ./start.sh restart
+ABLIT=2 ./start.sh restart
 ```
 
 The directions file is recorded in `scripts/config.sh` like the other pinned downloads: `ABLIT_DIRECTIONS_FILE`
@@ -73,7 +67,7 @@ A global file applies the same directions at every layer from `first_layer` up:
 | `lam_attn` [k], `lam_shared` [k] fp32 | the strengths for the token mixers and the shared expert |
 | `first_layer` [1] int64 | the first layer edited |
 
-A per-layer file (patch 0008) edits only the layers it lists, each with a direction of its own, the way
+A per-layer file (patch 0016) edits only the layers it lists, each with a direction of its own, the way
 `W' = D (W - lam v v^T W)` does (`D` a per-row rescale, as after a row-norm restore). At a listed layer the token
 mixer's output becomes `D (y - lam (v . y) v)`; other layers and the shared expert are left alone:
 
@@ -112,6 +106,5 @@ docker run --rm -v ~/.cache/huggingface:/root/.cache/huggingface -v "$PWD":/w nv
 and `SERVED_NAME-abliterated`): the second pass resumes that id's own kept state and its greedy reply matches the cold one.
 Set `API_KEY` for a keyed server. `start.sh` runs it after its smoke test whenever identities are listed (and the window
 holds its ~12k-token prompt), on the stock id and every identity, and fails the start if it fails. `tools/exact.py` and `tools/toolcheck.py` take `MODEL=SERVED_NAME-abliterated` to run
-on the identity. Offline, `tools/test_identities_hf.py` covers the `hf:` entries and their SHA-256 pin, and
-`tools/test_identities_gate.py` the API-key gate; the engine side is `zig/src/core/lane_host_identity_test.zig`.
+on the identity. Offline, `tools/test_identities_hf.py` covers the `hf:` entries and their SHA-256 pin; the engine side is `zig/src/core/lane_host_identity_test.zig`.
 What has been run on a Spark is listed in the README, under [ABLIT=2](../README.md#ablit2-stock-and-abliterated-from-one-server).

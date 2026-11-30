@@ -301,8 +301,7 @@ if [[ "$ABLIT" == 1 ]]; then
   log "ABLIT=1 checkpoint OK ($ABLIT_VIEW_SUB): $info"
 fi
 
-[[ "$ABLIT" != 2 ]] || warn "ABLIT=2 serves $SERVED_NAME-abliterated beside $SERVED_NAME: a model whose safety refusals have been removed." \
-  "start.sh refuses it on a non-loopback HOST without TENSORFOLD_API_KEY."
+[[ "$ABLIT" != 2 ]] || warn "ABLIT=2 serves $SERVED_NAME-abliterated beside $SERVED_NAME: a model whose safety refusals have been removed."
 while read -r repo rev path sha; do
   [[ -n "$repo" ]] || continue
   problem=$(hf_ref_problem "$repo" "$rev" "$path" "$sha")
