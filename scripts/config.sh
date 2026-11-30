@@ -164,6 +164,19 @@ export TF_FLASHNEXT_QSA_TC="${TF_FLASHNEXT_QSA_TC:-0}"
 # (0.5-1.6% of the layer's outputs by one ulp, state error ~1e-5) and replies can differ in wording; decode, verify passes, passes with
 # a prompt-cache mark inside and short passes keep the exact kernel. 0 keeps the exact bits.
 export TF_FLASHNEXT_GDN_WY="${TF_FLASHNEXT_GDN_WY:-0}"
+# Patch 0012 and the page cache (wave 8; the same bits, tools/exact.py hashes unchanged): WARM_ASYNC issues the next prompt chunk's n-gram
+# file hints (WARM_AHEAD) on a helper thread joined before the pass returns, instead of before the chunk launches (a 120-160 ms host gap
+# a chunk): +6% prefill at 16k tokens on fresh prompts, 0 restores the synchronous hints. TABLE_WARM reads the 26.8 GiB n-gram table
+# into the page cache after load (a background read of about 40 s; the cache gives it back under memory pressure, and `free` shows it
+# as buff/cache): a decode or prefill of text it has not seen reads RAM, not the NVMe (+4% decode at one stream and +2% prefill on fresh text,
+# 6% less first-run penalty); 0 leaves the table to the page cache's own pace.
+export TF_FLASHNEXT_WARM_ASYNC="${TF_FLASHNEXT_WARM_ASYNC:-1}"
+export TF_FLASHNEXT_TABLE_WARM="${TF_FLASHNEXT_TABLE_WARM:-1}"
+# Opt-in (engine setting, wave 8): a prompt pass on a server whose streams are all prefilling or idle takes this many rows (the engine's
+# `lone_rows`; unset, a 5-stream server keeps TF_FLASHNEXT_CHUNK). 8192 is exact (the 8k-row passes' replies equal the 3,072-row ones'), +4.5% prefill
+# at 16k and +3.5% at 4k tokens, but its scratch takes 2.6 GiB of the 4.4 GiB prompt cache (1.2 GiB left) and a request that arrives during a
+# lone prefill waits up to one 8,192-row pass (about 3.7 s) for its first token. Unset keeps the production behaviour.
+[[ -z "${TF_FLASHNEXT_CHUNK_SOLO:-}" ]] || export TF_FLASHNEXT_CHUNK_SOLO
 # The draft chain stops on the running product of its draft probabilities: keep draft j while p1*...*pj >= 0.4 (v1.2.7's default
 # TF_FLASHNEXT_CONFIDENCE, the rule patch 0017 restored). Beside other open streams v1.2.7 switches greedy chains to a 0.6 floor a
 # draft; TF_FLASHNEXT_SHARED_DRAFTS=0 keeps the product rule there too, as patch 0017 did up to 5 streams. Only draft rows change.

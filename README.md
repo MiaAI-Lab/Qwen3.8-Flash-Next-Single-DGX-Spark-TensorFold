@@ -39,7 +39,7 @@ is unchanged.
 ## Performance
 
 > **The sparkDash tables below are the v1.1.4 build's** (TensorFold v1.1.4 with its patches `0001` to `0017`, 2026-10-27). The recipe now builds
-> TensorFold v1.2.7 with patches `0001` to `0011` ([What the patches are](#what-the-patches-are); the A/B below ran on `0001` to `0004`); sparkDash has not been
+> TensorFold v1.2.7 with patches `0001` to `0012` ([What the patches are](#what-the-patches-are); the A/B below ran on `0001` to `0004`); sparkDash has not been
 > re-run on it. What has been
 > measured is an A/B of the two builds with `tools/bench_streams.py` on the same Spark (2026-11-12, defaults, greedy, 256 tokens, median of 3,
 > every stream the same prompt; v1.2.7 here with its default 1,536-row passes):
@@ -453,6 +453,9 @@ Every setting lives in [`scripts/config.sh`](scripts/config.sh). Override it fro
 | `TF_FLASHNEXT_PROMPT_FP4_TC` | `0` | patch 0008: `1` runs the prompt passes' routed MoE `gate_up` on block-scaled FP4 mma (about +12-15% prefill). Changes the numbers |
 | `TF_FLASHNEXT_QSA_TC` | `0` | patch 0010: `1` scores the QSA indexer of prompt passes on bf16 tensor cores (about +3% prefill at 64k, +1% at 16k). Changes the top-512 near-ties, so replies can differ |
 | `TF_FLASHNEXT_GDN_WY` | `0` | patch 0011: `1` runs the DeltaNet recurrence of prompt passes (128 rows or more, no prompt-cache mark inside) chunkwise on bf16 tensor cores: the kernel is 2.2-2.5x faster, about +3% to +7% prefill at 16k and 64k tokens. Not bit-exact (another order of sums), so replies can differ in wording |
+| `TF_FLASHNEXT_WARM_ASYNC` | `1` | patch 0012: the n-gram file hints of the next prompt chunk run on a helper thread joined before the pass returns (+6% prefill at 16k tokens on fresh prompts). Same bits; `0` restores the synchronous hints |
+| `TF_FLASHNEXT_TABLE_WARM` | `1` | the 26.8 GiB n-gram table is read into the page cache after load (about 40 s in the background, reclaimable): text the server has not seen reads RAM, not the NVMe (+4% decode at one stream and +2% prefill on fresh text). Same bits; `0` leaves it to the page cache's own pace |
+| `TF_FLASHNEXT_CHUNK_SOLO` | unset | rows of a prompt pass while no other stream decodes; `8192` is +4.5% prefill at 16k tokens and exact, but takes 2.6 GiB of the 4.4 GiB prompt cache and makes a request that arrives during a lone prefill wait up to one 8,192-row pass |
 | `TF_FLASHNEXT_WARM_AHEAD` | `1` | the next prompt chunk's n-gram rows are hinted to the page cache during the current one (upstream opt-in) |
 | `TF_FLASHNEXT_SAMPLED_HEADS` / `TF_FLASHNEXT_KEEP_LATE` / `TF_FLASHNEXT_SHARED_SIDE` / `TF_FLASHNEXT_GDN_LANES` | `1` | v1.2.7's defaults, listed so a `.env` can turn them off: sampled requests in the batched draft pass, pending DeltaNet rows instead of a replay, the shared expert on a side stream, a shared round's DeltaNet steps in one launch (the v1.1.4 build's patches 0007, 0012 and 0016) |
 | `TF_FLASHNEXT_HEAD_KV` | unset | `fp8` keeps the MTP head's own cache in fp8 under `KV_DTYPE=fp8`; unset, it stays bf16 while the stream fits its charge (patch 0003) |
@@ -528,6 +531,7 @@ Drafted replies are still checked: a drafted reply matches `"draft": false`.
 | `0009` | prompt attention over the fp8 KV cache stages the raw codes and converts in registers (`fn_attn_fused_kv8_raw`, 4 CTAs an SM), about 25% faster attention. Same bits; `TF_FLASHNEXT_ATTN_RAW=0` restores the old path |
 | `0010` | opt-in: the QSA indexer's block scores of prompt passes on bf16 tensor cores (`fn_qsa_scores_tc`, about 3x the SIMT kernel), +2.8% prefill at 64k tokens, +0.8% at 16k. Changes the top-512 near-ties: `TF_FLASHNEXT_QSA_TC=1` turns it on, default `0` |
 | `0011` | opt-in: the DeltaNet (GDN) recurrence of prompt passes chunkwise in the WY form (`fn_gdn_wy`: 16-row chunks, bf16 tensor cores with fp32 accumulation and hi/lo operands, the triangular solve and the decays in fp32, producer and consumer warps), 2.2-2.5x the sequential kernel, about +3% to +7% prefill at 16k and 64k tokens. Not bit-exact (the layer's outputs differ from the sequential kernel by bf16 rounding flips): `TF_FLASHNEXT_GDN_WY=1` turns it on, default `0` |
+| `0012` | the next prompt chunk's n-gram file hints (`TF_FLASHNEXT_WARM_AHEAD`) run on a helper thread that the chunk's step joins when its pass is done, instead of a 120-160 ms host gap before every full chunk, +6% prefill at 16k tokens on fresh prompts. Same bits; `TF_FLASHNEXT_WARM_ASYNC=0` restores the synchronous hints |
 
 The v1.1.4 build carried seventeen patches. v1.2.7 has most of the rest itself, and the recipe sets its switches for them in `scripts/config.sh`:
 
@@ -596,7 +600,7 @@ covers this repository's scripts only.
 - **Zig CUDA serving path and CUDA family registry:** Jürgen Schmied ([jschmied](https://github.com/jschmied)), in
   [TensorFold PR #443](https://github.com/ashhart/TensorFold/pull/443)
   (commit [`59e77e8`](https://github.com/ashhart/TensorFold/commit/59e77e8f4b875ce0e863a8c896fc8e424bc539ac)).
-- **The patches in `patches/` (0001 to 0004, 0006 to 0011):** written by MiaAI-Lab (Mia's AI Lab), MIT License. They modify
+- **The patches in `patches/` (0001 to 0004, 0006 to 0012):** written by MiaAI-Lab (Mia's AI Lab), MIT License. They modify
   TensorFold's own Flash Next CUDA engine (code by Ash Hart and the TensorFold contributors, under TensorFold's licenses). The list, with where each
   idea comes from, is in [`CREDITS.md`](CREDITS.md): the vision tower (0001, 0002), fp8 KV (0003; the format adapted from MiaAI-Lab's GLM recipe patch 0038)
   and the MXFP8 prompt tile (0004).

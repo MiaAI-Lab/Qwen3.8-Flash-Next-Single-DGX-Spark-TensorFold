@@ -60,3 +60,61 @@ If the exact items land: prefill +5-10% on fresh prompts, dec5d +4-6%, C=1 about
 ## 5. Governance
 
 Same bar as plan 1: an item under 2% end to end on its target workload, or with more than 2% regression elsewhere in `tools/bench_streams.py`, is not shipped; its measurement is recorded as a negative result. Exact items must keep every `exact.py` hash (also `--pad 3000`) identical to the current image. Patches continue the series at 0012. Nothing is pushed.
+
+## 6. Results (wave 8, 2026-11-30, `opt-wave8` in the tf-src checkout)
+
+Worker run of this plan on the dev build (`tf-src` @ `opt-wave8`, builds `wave8/bin/tf-a1`, served as a test container with the production environment, `PARALLEL=5`). All prefill A/Bs use never-used prompt seeds; every arm of an A/B is a fresh server on the same binary with only the switch changed. Hash baselines are the wave 7 image's (`wave7/final/exact.txt`, `pad.txt`).
+
+### 6.1 Step 0 probes
+
+| Probe | Result | Consequence |
+| --- | --- | --- |
+| `TF_FLASHNEXT_CHUNK_SOLO=8192` on `PARALLEL=5`, fresh seeds | 16k: 2,082/2,114/2,146 to 2,166/2,220/2,240 tok/s (**+4.5%**); 4k: 2,150/2,156/2,167 to 2,203/2,297/2,234 (**+3.5%**). `exact.py`, `--pad 3000` hashes identical; the 8 + 4 long-prompt replies (`q.py`, `q64.py`) identical (8/8, 4/4) | Go. The scratch for 8,192 rows takes the model line from 75.18 to 77.82 GiB and the prompt cache from 4.4 GiB to 1.2 GiB, and a request arriving during a lone prefill waits up to one 8,192-row pass, so it ships as a documented opt-in (item 6) |
+| FP8 block-scaled mma peak (`wave8/bench/peak8.cu`, `kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32`, e4m3 + ue8m0) | **175.2 TFLOP/s** against 87.3 for bf16 `m16n8k16` in the same loop (2.0x) | Passes the 150 gate for item 7 |
+| Draft acceptance, `DRAFT_HEAD=bf16` against `affine4` (dec1 x2 + dec5d x2, 3,028 tokens each) | affine4: 1,922 accepted of 3,322 proposed (0.579), 2.748 tokens a round; bf16: 1,946 of 3,260 (0.597), 2.809 tokens a round. bf16 drafts are 2.2% better in yield (and 7% slower in decode, 53.7 against 58.0 tok/s) | Fails the gate (acceptance must move 1% or less): item 5 not built |
+| First-run against repeated-run decode, never-used prompts (same greedy tokens, so the same table rows), page cache as left by the server | one stream, first/repeat: 46.4/49.2, 47.7/50.9, 48.4/51.5 tok/s (**-6.0%**, -6.3%, -6.0%); five distinct prompts: 122.8/134.1, 123.1/133.5, 124.8/134.5 (-8.4%, includes the other streams' prefill) | The decode wait is cold-table reads (`fincore`-style `mincore` on the table shards: 15% resident). Warming the table recovers most of it (next row) |
+| Same with `TF_FLASHNEXT_TABLE_WARM=1` (26.8 GiB read ahead after load) | one stream first/repeat: 52.1/53.8, 51.5/52.5, 55.8/56.8 (**-3.2%, -1.9%, -1.8%**); five streams still -8%/-6% (not the NVMe: prefill of the five prompts and mapped-page faults) | Wave 8 ships `TABLE_WARM=1`; the rest of the one-stream gap is under 2%, so item 2's draft-time gather is not built |
+| Per-site GB/s from `w4d1m0_dec1.sqlite` (weights over kernel time, 48 layers) | out_proj (40,1,8): 95 us, about 170 GB/s; HC down (11,1,8): 41 us, 160-190 GB/s; HC low-rank (20,1,4): 39 us, 167 GB/s; HC up (160,1,1): 33 us, 196 GB/s. The ceiling here is 225-236 GB/s | Only out_proj and HC down are under 180; ideal savings at the ceiling about 1.3 and 0.8 ms a round, see item 3 |
+
+### 6.2 Item 1: shipped, patch 0012 (bit-exact, `TF_FLASHNEXT_WARM_ASYNC`, default on)
+
+`cuda_lanes.zig` `step` hinted the next chunk's n-gram rows (`cuda_ple_ahead.zig:warm`, one `posix_fadvise(WILLNEED)` a row, about 41 us each) on the driver thread before the current chunk launched. `warmAsync` runs it on a helper thread that `step` joins when its pass returns (no borrowed prompt or shard outlives the pass). Same binary, switch off then on, fresh seeds on fresh servers:
+
+| Workload | `WARM_ASYNC=0` | `WARM_ASYNC=1` | Gain |
+| --- | --- | --- | ---: |
+| Prefill 16k, seeds 121-124 / 131-134 | 2,071 / 2,118 / 2,101 / 2,135 | 2,192 / 2,218 / 2,257 / 2,262 | **+6.0%** (means 2,106 to 2,232) |
+| Prefill 4k, seeds 221-223 / 231-232 | 2,169 / 2,163 / 2,113 | 2,184 / 2,191 | +2% |
+| Prefill 16k with `TABLE_WARM=1`, seeds 141-144 | - | 2,271 / 2,269 / 2,292 / 2,303 | 2,284 mean, +2.3% over async alone |
+| Prefill 4k with `TABLE_WARM=1`, seeds 241-243 | - | 2,272 / 2,220 / 2,272 | 2,255 mean |
+
+Gates: `exact.py` and `exact.py --pad 3000` hashes identical to the wave 7 image's with the switch on, with `TABLE_WARM=1` too; `toolcheck.py` 3/3.
+
+### 6.3 Item 2: not built (probe says the remainder is under 2%)
+
+See 6.1: the decode first-run penalty is cold n-gram reads; `TF_FLASHNEXT_TABLE_WARM=1` (existing, exact) takes the one-stream penalty from 6% to 2%, so a draft-time gather or hint could win at most the remaining 2% at C=1 (and nothing measured at C=5). The C=1 verify graph recapture fix is bounded at 1-1.5% by itself. Both are under the 2% bar. `TABLE_WARM` is shipped instead (config only).
+
+### 6.4 Item 3: not built (sweep flat, bound under the bar)
+
+The bit-exact retiling lever that exists is the 32-column half tile (`TF_QMMF_HALF_BELOW`, same sums; K slices are fixed by the weight shape, so a different split would change the bits). Steady-state decode, fixed prompts, `TABLE_WARM=1`:
+
+| `HALF_BELOW` | dec1 x4 (tok/s) | dec5 x2 | dec5d x3 |
+| --- | --- | --- | --- |
+| 0 (never half tiles) | 56.8 / 57.8 / 58.2 / 58.1 | 220.0 / 223.4 | 119.1 / 123.6 / 123.2 |
+| 96 (default) | 57.6 / 58.9 / 58.7 / 58.7 | 220.5 / 224.8 | 119.8 / 124.1 / 123.9 |
+| 400 | 57.1 / 58.7 / 58.7 / 58.9 | 223.0 / 225.1 | 118.5 / 124.1 / 124.3 |
+| 1000 | 57.9 / 58.8 / 58.7 / 58.7 | 218.6 / 224.2 | 119.1 / 124.2 / 124.1 |
+| 4000 | 57.6 / 58.6 / 58.7 / 58.6 | 221.7 / 224.3 | 120.1 / 123.8 / 123.7 |
+
+Flat (the first iteration of each is warm-up). A new kernel would have to move out_proj and HC down from 160-190 to the 225 GB/s ceiling at bit-identical sums: about 1.3 + 0.8 ms of a roughly 40 ms round at the ideal (5%), with PDL bounded at 0.75%. Not built: the realistic half of the ideal is at the 2% bar and the work is 8-12 h of kernel and dispatch changes.
+
+### 6.5 Item 4: killed (fallback 46% at top_k 20, not under 2%)
+
+Built the seed change: score the y4's best 64 columns exactly and take the threshold from the k-th largest exact value among them (instead of the smallest of the k seeds). `check-differs 0` (still exact), but at temperature 1, top_k 20, top_p 0.95, one stream, `TF_FLASHNEXT_HEAD2_TOPK=1` + `HEAD2_STATS=1`, fallback to the full row fell from **52.1% to 46.6%** at one stream (55.6% for five streams with the old seeds), 20,000 kept columns a row on average (cap 16,384). The cause is the affine4 bound itself: with a flat top-20 the slack `|y4|/256 + c|h|` keeps tens of thousands of columns whatever the threshold, and each flagged row costs a full-head pass. Sampled decode (server defaults, 256 tokens): `HEAD2_TOPK=0` (shipped default) 39.9 / 63.1 / 49.6 / 42.8 tok/s at one stream (mean 48.8) and 101.2 / 106.9 at five streams; `HEAD2_TOPK=1` with the new seeds 42.9 / 37.5 / 43.8 (mean 41.4) at one stream and 73.1 at five streams: slower. The change is reverted, nothing shipped. Sampled streams run at 40-50 tok/s at C=1 and about 105 total at C=5 (greedy 58 and 222): the sampled-workload number for the final table is the `HEAD2_TOPK=0` row.
+
+### 6.6 Item 5: not built (probe)
+
+See 6.1: acceptance moves 2.2% in yield between bf16 and affine4 drafts, over the 1% gate, and quantizing more of the draft head can only lower it.
+
+### 6.7 Item 6: `CHUNK_SOLO=8192`, documented opt-in
+
+Exact (hashes and long replies identical) and +3.5% to +4.5% prefill, but memory and latency costs (6.1). A server with `--parallel 1` already takes 8,192-row passes by default. Left unset in `config.sh`; `TF_FLASHNEXT_CHUNK_SOLO=8192 ./start.sh restart` turns it on.

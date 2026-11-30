@@ -1,9 +1,21 @@
 # Changelog
 
 Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:v1.2.7-93a2e93`, built by
-`scripts/prepare.sh` from TensorFold v1.2.7 (`93a2e93e`) plus `patches/` (0001 to 0011).
+`scripts/prepare.sh` from TensorFold v1.2.7 (`93a2e93e`) plus `patches/` (0001 to 0012).
 
 ## Unreleased
+
+**2026-11-30: patch 0012: n-gram read-ahead off the prefill driver thread (`TF_FLASHNEXT_WARM_ASYNC`, default on), `TF_FLASHNEXT_TABLE_WARM` default on, `CHUNK_SOLO` documented (wave 8).**
+The page cache cannot hold the 26.8 GiB n-gram table (only 15% of it was resident), and the prompt path hinted the next chunk's rows
+with one synchronous `posix_fadvise` per row before launching the current chunk (a 120-160 ms host gap a full chunk). Patch 0012 runs those
+hints on a helper thread joined at the end of the step: prefill on fresh prompts, same binary, switch off then on, 16k tokens
+2,071/2,118/2,101/2,135 to 2,192/2,218/2,257/2,262 tok/s (+6.0%), 4k tokens 2,169/2,163/2,113 to 2,184/2,191 (+2%). Bit-exact (it is file hints):
+`exact.py`, `exact.py --pad 3000` hashes unchanged, `toolcheck.py` 3/3. `TF_FLASHNEXT_TABLE_WARM=1` (an upstream knob, now on) reads the table
+into the page cache after load: with it the first-run penalty of a decode on unseen text drops from 6% to 2% at one stream, and prefill
+on fresh text gains another 2% (16k: 2,232 to 2,284 tok/s mean); same hashes. `TF_FLASHNEXT_CHUNK_SOLO=8192` (config only, unset by default): +4.5% prefill
+at 16k, replies identical to the 3,072-row passes, but 2.6 GiB less prompt cache. Measured and not shipped (plan 2, section 9): the decode-time
+draft-token n-gram gather (what is left after the table warm-up is under 2%), re-tiling the decode GEMVs (`TF_QMMF_HALF_BELOW` sweep flat), the sampled
+two-stage head (fallback 46% at top_k 20, not under 2%), MTP-layer 4-bit (acceptance moves 2.2%, not 1%).
 
 **2026-11-29: patch 0011: opt-in chunkwise (WY) DeltaNet prefill (`TF_FLASHNEXT_GDN_WY=1`, default off).**
 The 36 DeltaNet layers' recurrence of prompt passes (128 rows or more, no prompt-cache mark inside) can run chunkwise:
