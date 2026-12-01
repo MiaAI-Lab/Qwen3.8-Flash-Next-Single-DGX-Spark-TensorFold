@@ -1,0 +1,931 @@
+diff --git a/zig/kernels/cuda/flashnext_head2.cuh b/zig/kernels/cuda/flashnext_head2.cuh
+new file mode 100644
+index 00000000..4e701d9b
+--- /dev/null
++++ b/zig/kernels/cuda/flashnext_head2.cuh
+@@ -0,0 +1,293 @@
++// Flash Next's two-stage language head (cuda_head2.zig): an affine4 copy of lm_head ranks the vocabulary, then only the
++// columns its error bound cannot rule out are scored on the BF16 head with the BF16 head's own bits.
++//
++// The BF16 head (qmmf_kernel<BF16, BM, 64, ...> at one K slice) gives column c of row r as one chain of
++// mma.m16n8k16 over K in k16 order from +0, times `scale`, rounded to bf16. An output element of an mma depends only on
++// its row of A and its column of B, so the same chain over a gathered column gives the same bits (fn_head2_exact).
++//
++// Bound: for every column, true <= ub = y4 + |y4| / 256 + c[col] * |h|, with c from the load (cuda_head2.zig). A row's
++// seeds (its top-k by y4) are scored exactly; thr is the bf16 step below the smallest. A column with ub < thr has an exact
++// bf16 value below every seed's, so the row's argmax and top-k (ties by lowest column) are among the columns kept.
++// Kept columns get their exact values, every other one -inf; more than `cap` kept: the row's flag, then the full row.
++
++#include <cuda_bf16.h>
++#include <math_constants.h>
++#include <stdint.h>
++
++namespace fn_head2 {
++
++__device__ __forceinline__ void mma(float (&d)[4], uint32_t a0, uint32_t a2, uint32_t b0, uint32_t b1) {
++    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
++        "{%0, %1, %2, %3};\n"
++        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++        : "r"(a0), "r"(a0), "r"(a2), "r"(a2), "r"(b0), "r"(b1));
++}
++
++// The BF16 head's value of `col` for the row `h` (all 16 A rows the same): lane (g, t) loads column cols[g]'s B pairs;
++// lanes 0..3 return columns 2t and 2t + 1 in v0, v1. K % 64 == 0; w is the packed head (qmmf.zig packBf16).
++__device__ __forceinline__ void exact8(const uint32_t* __restrict__ h, const uint2* __restrict__ w, int K, int col,
++                                       int lane, float& v0, float& v1) {
++    const int t = lane & 3, KG = K / 64;
++    const uint2* wc = w + static_cast<size_t>(col / 64) * KG * 1024 + ((col % 64) / 8) * 128 + (col % 8) * 4 + t;
++    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++#pragma unroll 8
++    for (int s = 0; s < K / 16; ++s) {
++        const int g = s >> 2, kt = s & 3;
++        const uint2 b = wc[static_cast<size_t>(g) * 1024 + kt * 32];
++        const uint32_t a0 = h[s * 8 + t], a2 = h[s * 8 + 4 + t];
++        mma(d, a0, a2, b.x, b.y);
++    }
++    v0 = d[0];
++    v1 = d[1];
++}
++
++__device__ __forceinline__ float bf(unsigned short u) { return __uint_as_float(static_cast<uint32_t>(u) << 16); }
++
++// The next bf16 value below v (v finite), as a float.
++__device__ __forceinline__ float below(float v) {
++    const uint32_t u = __float_as_uint(v) >> 16;
++    uint32_t p;
++    if ((u & 0x7fffu) == 0) p = 0x8001u;                 // +-0: the smallest negative subnormal
++    else if (u & 0x8000u) p = u + 1;                     // negative: larger magnitude
++    else p = u - 1;
++    return __uint_as_float(p << 16);
++}
++
++}  // namespace fn_head2
++
++// Program (row), 256 threads: |h| for row r (rounded up), its k seeds (fn_row_topk columns of y4) scored exactly,
++// thr[r] = the bf16 step below the smallest seed (-inf if any seed is not finite); count[r] and flag[r] cleared.
++extern "C" __global__ void __launch_bounds__(256) fn_head2_seed(const __nv_bfloat16* __restrict__ x, int ldx,
++                                                                const unsigned char* __restrict__ w, int K, float scale,
++                                                                const int* __restrict__ seeds, int k,
++                                                                float* __restrict__ hn, float* __restrict__ thr,
++                                                                int* __restrict__ count, int* __restrict__ flag) {
++    using namespace fn_head2;
++    const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    const __nv_bfloat16* xr = x + static_cast<size_t>(r) * ldx;
++    float ss = 0.0f;
++    for (int i = tid; i < K; i += blockDim.x) {
++        const float v = __bfloat162float(xr[i]);
++        ss = fmaf(v, v, ss);
++    }
++    for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
++    __shared__ float part[8];
++    __shared__ float low[8];
++    if (lane == 0) part[warp] = ss;
++    // warp j scores seeds 8j .. 8j + 7 (a short last group repeats its last seed)
++    float mine = CUDART_INF_F;
++    if (warp * 8 < k) {
++        const int g = lane >> 2, t = lane & 3;
++        const int col = seeds[r * k + min(warp * 8 + g, k - 1)];
++        float v0, v1;
++        exact8(reinterpret_cast<const uint32_t*>(xr), reinterpret_cast<const uint2*>(w), K, col, lane, v0, v1);
++        if (lane < 4) {
++            const float e0 = __bfloat162float(__float2bfloat16_rn(v0 * scale));
++            const float e1 = __bfloat162float(__float2bfloat16_rn(v1 * scale));
++            const bool ok0 = warp * 8 + 2 * t < k, ok1 = warp * 8 + 2 * t + 1 < k;
++            if (ok0) mine = isfinite(e0) ? fminf(mine, e0) : -CUDART_INF_F;
++            if (ok1) mine = isfinite(e1) ? fminf(mine, e1) : -CUDART_INF_F;
++        }
++    }
++    for (int o = 16; o; o >>= 1) mine = fminf(mine, __shfl_xor_sync(0xffffffffu, mine, o));
++    if (lane == 0) low[warp] = mine;
++    __syncthreads();
++    if (tid == 0) {
++        float s = 0.0f, m = CUDART_INF_F;
++        for (int i = 0; i < 8; ++i) {
++            s += part[i];
++            m = fminf(m, low[i]);
++        }
++        hn[r] = sqrtf(s) * (1.0f + 1.0f / 1024.0f);
++        thr[r] = isfinite(m) ? below(m) : -CUDART_INF_F;
++        count[r] = 0;
++        flag[r] = 0;
++    }
++}
++
++// Grid (V / 2048 rounded up, rows), 256 threads of 8 columns: every column whose bound reaches thr[r] goes to the row's
++// list (cap at most, more: flag[r]); every column of y (y4 on entry, the scores row after) becomes -inf.
++extern "C" __global__ void __launch_bounds__(256) fn_head2_pick(__nv_bfloat16* __restrict__ y, int V,
++                                                                const float* __restrict__ c, const float* __restrict__ hn,
++                                                                const float* __restrict__ thr, int* __restrict__ cand,
++                                                                int cap, int* __restrict__ count,
++                                                                int* __restrict__ flag) {
++    using namespace fn_head2;
++    const int r = blockIdx.y;
++    const int i0 = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
++    const float n = hn[r], th = thr[r];
++    __nv_bfloat16* yr = y + static_cast<size_t>(r) * V;
++    if (i0 >= V) return;
++    uint4 raw = *reinterpret_cast<const uint4*>(yr + i0);
++    const unsigned short* q = reinterpret_cast<const unsigned short*>(&raw);
++    const float4 c0 = *reinterpret_cast<const float4*>(c + i0), c1 = *reinterpret_cast<const float4*>(c + i0 + 4);
++    const float cs[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
++    unsigned keep = 0;
++#pragma unroll
++    for (int e = 0; e < 8; ++e) {
++        const float v = bf(q[e]);
++        const float slack = fmaf(cs[e], n, fabsf(v) * (1.0f / 256.0f));
++        const float ub = v + slack * (1.0f + 1.0f / 65536.0f);
++        // a non-finite approximation (or bound) is always kept
++        if (!(ub < th)) keep |= 1u << e;
++    }
++    const int mine = __popc(keep);
++    const unsigned lanes = __activemask();
++    const int lane = threadIdx.x & 31;
++    int pre = mine;
++    for (int o = 1; o < 32; o <<= 1) {
++        const int up = __shfl_up_sync(lanes, pre, o);
++        if (lane >= o) pre += up;
++    }
++    const int total = __shfl_sync(lanes, pre, 31 - __clz(lanes));
++    int base = 0;
++    const int leader = __ffs(lanes) - 1;
++    if (lane == leader && total > 0) base = atomicAdd(count + r, total);
++    base = __shfl_sync(lanes, base, leader);
++    int at = base + pre - mine;
++    if (total > 0 && base + total > cap && lane == leader) flag[r] = 1;
++#pragma unroll
++    for (int e = 0; e < 8; ++e)
++        if (keep & (1u << e)) {
++            if (at < cap) cand[static_cast<size_t>(r) * cap + at] = i0 + e;
++            ++at;
++        }
++    const uint4 ninf = make_uint4(0xff80ff80u, 0xff80ff80u, 0xff80ff80u, 0xff80ff80u);
++    *reinterpret_cast<uint4*>(yr + i0) = ninf;
++}
++
++// Persistent warps over every row's listed columns (eight a warp, rows' chunks end to end): each scored exactly into y.
++// A flagged row is left to fn_head2_full.
++extern "C" __global__ void __launch_bounds__(256) fn_head2_exact(const __nv_bfloat16* __restrict__ x, int ldx,
++                                                                 const unsigned char* __restrict__ w, int K, float scale,
++                                                                 const int* __restrict__ cand, int cap,
++                                                                 const int* __restrict__ count,
++                                                                 const int* __restrict__ flag, int rows,
++                                                                 __nv_bfloat16* __restrict__ y, int V) {
++    using namespace fn_head2;
++    const int lane = threadIdx.x & 31;
++    const int gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, nw = (gridDim.x * blockDim.x) >> 5;
++    const int g = lane >> 2, t = lane & 3;
++    // rows <= 64: lane l holds rows l and l + 32's chunk counts, a warp scan gives each row's first chunk
++    int c0 = 0, c1 = 0;
++    if (lane < rows && !flag[lane]) c0 = (min(count[lane], cap) + 7) / 8;
++    if (lane + 32 < rows && !flag[lane + 32]) c1 = (min(count[lane + 32], cap) + 7) / 8;
++    int s0 = c0, s1 = c1;
++    for (int o = 1; o < 32; o <<= 1) {
++        const int u0 = __shfl_up_sync(0xffffffffu, s0, o), u1 = __shfl_up_sync(0xffffffffu, s1, o);
++        if (lane >= o) {
++            s0 += u0;
++            s1 += u1;
++        }
++    }
++    const int tot0 = __shfl_sync(0xffffffffu, s0, 31);
++    s1 += tot0;
++    const int total = __shfl_sync(0xffffffffu, s1, 31);
++    // inclusive ends of each row's chunks: row r ends at end(r)
++    for (int ch = gw; ch < total; ch += nw) {
++        // the row: the first whose inclusive end passes ch
++        const unsigned b0 = __ballot_sync(0xffffffffu, s0 > ch), b1 = __ballot_sync(0xffffffffu, s1 > ch);
++        const int r = b0 ? __ffs(b0) - 1 : 32 + __ffs(b1) - 1;
++        const int end = r < 32 ? __shfl_sync(0xffffffffu, s0, r) : __shfl_sync(0xffffffffu, s1, r - 32);
++        const int cnt = r < 32 ? __shfl_sync(0xffffffffu, c0, r) : __shfl_sync(0xffffffffu, c1, r - 32);
++        const int local = ch - (end - cnt);
++        const int n = min(count[r], cap);
++        const int* cr = cand + static_cast<size_t>(r) * cap;
++        const uint32_t* xr = reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(r) * ldx);
++        const int col = cr[min(local * 8 + g, n - 1)];
++        float v0, v1;
++        exact8(xr, reinterpret_cast<const uint2*>(w), K, col, lane, v0, v1);
++        if (lane < 4) {
++            const int j0 = local * 8 + 2 * t, j1 = j0 + 1;
++            if (j0 < n) y[static_cast<size_t>(r) * V + cr[j0]] = __float2bfloat16_rn(v0 * scale);
++            if (j1 < n) y[static_cast<size_t>(r) * V + cr[j1]] = __float2bfloat16_rn(v1 * scale);
++        }
++    }
++}
++
++// Grid (V / 2048 rounded up, rows), 256 threads of 8 columns: each row's best y4 column (ties: lowest) into key[r]
++// as order << 32 | ~column by atomicMax (key cleared before); seeds[r] = its column after fn_head2_argmax_done.
++extern "C" __global__ void __launch_bounds__(256) fn_head2_argmax(const __nv_bfloat16* __restrict__ y, int V,
++                                                                  unsigned long long* __restrict__ key) {
++    const int r = blockIdx.y, i0 = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
++    unsigned long long best = 0;
++    if (i0 < V) {
++        const uint4 raw = *reinterpret_cast<const uint4*>(y + static_cast<size_t>(r) * V + i0);
++        const unsigned short* q = reinterpret_cast<const unsigned short*>(&raw);
++#pragma unroll
++        for (int e = 0; e < 8; ++e) {
++            unsigned int u = q[e];
++            if (u == 0x8000u) u = 0;
++            // NaN sorts above +inf (kept as the seed: its exact value fails the seed's finite test, the row goes full)
++            const unsigned int ord = (u & 0x8000u) ? (~u & 0xFFFFu) : (u | 0x8000u);
++            const unsigned long long k = (static_cast<unsigned long long>(ord) << 32) | (0xFFFFFFFFu - (i0 + e));
++            best = k > best ? k : best;
++        }
++    }
++    for (int o = 16; o; o >>= 1) {
++        const unsigned long long other = __shfl_xor_sync(0xffffffffu, best, o);
++        best = other > best ? other : best;
++    }
++    __shared__ unsigned long long wb[8];
++    if ((threadIdx.x & 31) == 0) wb[threadIdx.x >> 5] = best;
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        for (int i = 1; i < 8; ++i) best = wb[i] > best ? wb[i] : best;
++        if (best) atomicMax(key + r, best);
++    }
++}
++
++// One thread a row: the argmax keys as seed columns (k = 1).
++extern "C" __global__ void fn_head2_argmax_done(const unsigned long long* __restrict__ key, int rows,
++                                                int* __restrict__ seeds) {
++    const int r = blockIdx.x * blockDim.x + threadIdx.x;
++    if (r < rows) seeds[r] = static_cast<int>(0xFFFFFFFFu - static_cast<unsigned int>(key[r] & 0xFFFFFFFFu));
++}
++
++// Persistent warps: a flagged row's every column scored exactly (the fallback); no flag: nothing.
++extern "C" __global__ void __launch_bounds__(256) fn_head2_full(const __nv_bfloat16* __restrict__ x, int ldx,
++                                                                const unsigned char* __restrict__ w, int K, float scale,
++                                                                const int* __restrict__ flag, int rows,
++                                                                __nv_bfloat16* __restrict__ y, int V) {
++    using namespace fn_head2;
++    const int lane = threadIdx.x & 31;
++    const int gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, nw = (gridDim.x * blockDim.x) >> 5;
++    const int g = lane >> 2, t = lane & 3;
++    for (int r = 0; r < rows; ++r) {
++        if (!flag[r]) continue;
++        const uint32_t* xr = reinterpret_cast<const uint32_t*>(x + static_cast<size_t>(r) * ldx);
++        for (int ch = gw; ch * 8 < V; ch += nw) {
++            const int col = min(ch * 8 + g, V - 1);
++            float v0, v1;
++            exact8(xr, reinterpret_cast<const uint2*>(w), K, col, lane, v0, v1);
++            if (lane < 4) {
++                const int j0 = ch * 8 + 2 * t, j1 = j0 + 1;
++                if (j0 < V) y[static_cast<size_t>(r) * V + j0] = __float2bfloat16_rn(v0 * scale);
++                if (j1 < V) y[static_cast<size_t>(r) * V + j1] = __float2bfloat16_rn(v1 * scale);
++            }
++        }
++    }
++}
++
++// One block: the pass's counters (TF_FLASHNEXT_HEAD2_STATS): rows, kept columns, flagged rows, passes, rows whose
++// fn_row_best (ba, from the fast row) and the full head's (bb) differ, the largest kept count.
++extern "C" __global__ void fn_head2_stats(const int* __restrict__ count, const int* __restrict__ flag, int rows,
++                                          const float* __restrict__ ba, const float* __restrict__ bb,
++                                          unsigned long long* __restrict__ stats) {
++    if (threadIdx.x != 0) return;
++    unsigned long long kept = 0, flagged = 0, differ = 0, top = stats[5];
++    for (int r = 0; r < rows; ++r) {
++        kept += count[r];
++        flagged += flag[r] != 0;
++        if (static_cast<unsigned long long>(count[r]) > top) top = count[r];
++        if (ba && (__float_as_uint(ba[r * 4]) != __float_as_uint(bb[r * 4]) ||
++                   __float_as_uint(ba[r * 4 + 2]) != __float_as_uint(bb[r * 4 + 2])))
++            ++differ;
++    }
++    stats[0] += rows;
++    stats[1] += kept;
++    stats[2] += flagged;
++    stats[3] += 1;
++    stats[4] += differ;
++    stats[5] = top;
++}
+diff --git a/zig/kernels/cuda/flashnext_mtp.cu b/zig/kernels/cuda/flashnext_mtp.cu
+index 010e1b45..8df7b4b4 100644
+--- a/zig/kernels/cuda/flashnext_mtp.cu
++++ b/zig/kernels/cuda/flashnext_mtp.cu
+@@ -224,3 +224,5 @@ extern "C" __global__ void __launch_bounds__(1024) fn_row_topk(const __nv_bfloat
+     __syncthreads();
+     if (t == 0 && row_bad) oc[0] = -1;
+ }
++
++#include "flashnext_head2.cuh"
+diff --git a/zig/src/families/flashnext/cuda_batch_head.zig b/zig/src/families/flashnext/cuda_batch_head.zig
+index 56cdd840..7d70dcff 100644
+--- a/zig/src/families/flashnext/cuda_batch_head.zig
++++ b/zig/src/families/flashnext/cuda_batch_head.zig
+@@ -31,7 +31,7 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
+             }
+             try self.readoutKeep(self.m.mixer, 0, n, mixer_keep);
+             const out = if (self.hooks.logits_out != 0) self.hooks.logits_out else return error.UnexpectedTensor;
+-            try self.projectHead(out, n);
++            if (if (logits_host == null) fast(self, n) else null) |h2| try h2.project(self, self.m.head.native.?, out, n, self.hooks.head_k) else try self.projectHead(out, n);
+             row0 = 0;
+             for (self.lanes) |l| {
+                 try self.copy(l.logits, out + row0 * vocab * 2, l.rows * vocab * 2);
+@@ -74,6 +74,15 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
+     }
+ }
+ 
++/// The two-stage head for these rows: asked for, loaded, one GPU, the whole BF16 head on its one-slice lane tile.
++fn fast(self: anytype, n: usize) ?*const @import("cuda_head2.zig").Head2 {
++    const h2 = self.m.head2 orelse return null;
++    const w = self.m.head.native orelse return null;
++    if (self.hooks.head_k == 0 or self.m.collective != null or self.m.head.n != vocab or n > @import("cuda_head2.zig").max_rows) return null;
++    if (w.mode != .bf16 or w.scale != 1.0 or cuda.qmmf.slices(w) != 1 or n >= cuda.qmmf.prompt_rows) return null;
++    return h2;
++}
++
+ /// Column tiles keep their own reduction order; each gathered row restores global vocabulary order.
+ pub fn projectHead(self: anytype, out: u64, n: usize) !void {
+     const s = self.s;
+diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
+index e5010b37..4503835e 100644
+--- a/zig/src/families/flashnext/cuda_batch_state.zig
++++ b/zig/src/families/flashnext/cuda_batch_state.zig
+@@ -155,6 +155,8 @@ pub const Hooks = struct {
+     marks: [max_marks]Mark = .{ .{}, .{} },
+     /// TF_FLASHNEXT_GRAPH_TAIL: a lone verify's copies and row best around the pass, in its graph when it has one.
+     tail: ?*const @import("cuda_graph_tail.zig").Tail = null,
++    /// `.all` rows drawn greedily (1) or from a top_k <= 64 (k) take the two-stage head (cuda_head2.zig); 0: the full head.
++    head_k: u8 = 0,
+ };
+ 
+ /// Rows a layer's pending-row log holds, and the pending count past which a chain stores its state in place.
+@@ -555,6 +557,8 @@ pub const Model = struct {
+     layers: []const Layer,
+     mixer: HcW,
+     head: Q4,
++    /// The two-stage head beside `head` (cuda_head2.zig), null: off.
++    head2: ?*const @import("cuda_head2.zig").Head2 = null,
+     ngram: *const ple.Ngram,
+     /// The engine's own adds to the MoE outputs: a taught folder's pockets (null: none).
+     pocket: ?MoeAdd = null,
+diff --git a/zig/src/families/flashnext/cuda_draw_batch.zig b/zig/src/families/flashnext/cuda_draw_batch.zig
+index 7b7a778c..a9b61da3 100644
+--- a/zig/src/families/flashnext/cuda_draw_batch.zig
++++ b/zig/src/families/flashnext/cuda_draw_batch.zig
+@@ -69,6 +69,7 @@ pub fn drawsMany(h: *const mtp.Head, st: cuda.Stream, a: std.mem.Allocator, scor
+         if (greedy) try h.best(st, scores, vocab, vocab, rows, b.device.ptr);
+         if (k != 0) try h.topk(st, scores, vocab, vocab, rows, k, b.device.ptr + vals_at, b.device.ptr + cols_at);
+         try st.synchronize();
++        if (@import("cuda_head2.zig").current) |h2| h2.report(st);
+         try cuda.memory.download(st.d, b.device.ptr, b.host);
+     }
+     var row0: usize = 0;
+diff --git a/zig/src/families/flashnext/cuda_head2.zig b/zig/src/families/flashnext/cuda_head2.zig
+new file mode 100644
+index 00000000..dd340628
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_head2.zig
+@@ -0,0 +1,329 @@
++//! The two-stage language head for verify windows (flashnext_head2.cuh): an affine4 copy of lm_head ranks every column,
++//! then the BF16 head scores (with its own bits) only the columns the copy's error bound cannot rule out.
++//!
++//! A row that needs its argmax (greedy; or with TF_FLASHNEXT_HEAD2_TOPK=1 its top_k <= 64 for fn_row_topk draws) gets a
++//! scores row whose kept columns hold the BF16 head's exact values and every other column -inf: fn_row_best and
++//! fn_row_topk read the same answer from it as from the full row. A row whose kept columns overflow `cap` is scored in
++//! full on the device (fn_head2_full). Every kernel has a fixed shape, so the window and shared graphs capture it.
++//! Seeds: greedy rows take the y4 argmax (fn_head2_argmax), top_k rows fn_row_topk's k best y4 columns.
++//!
++//! The bound per column i, for any input row h: BF16 head value <= y4_i + |y4_i| / 256 + c_i * |h|, where
++//!   c_i = |w_i - w4_i| + 2^-8 * |s q + |b|| + 2^-12 * |w_i|   (L2 norms over the row, in f64, rounded up)
++//! The first term is Cauchy-Schwarz on the quantization error; the second covers the affine kernel's fp32 sums and its
++//! group sums of h; the third the BF16 kernel's fp32 chain; |y4| / 256 the affine output's bf16 rounding.
++//!
++//! TF_FLASHNEXT_HEAD_TWOSTAGE=0 turns it off (the full BF16 head for every pass). Device bytes: ~398 MB (affine4 copy)
++//! + 1 MB (c) + candidates. TF_FLASHNEXT_HEAD2_STATS=1 prints kept-column counts; TF_FLASHNEXT_HEAD2_CHECK=1 also runs
++//! the full BF16 head on every fast pass and counts rows whose fn_row_best differs (expected 0).
++const std = @import("std");
++const cuda = @import("cuda");
++const wt = @import("cuda_prompt_wt.zig");
++const affine = @import("cuda_draft_affine.zig");
++
++const vocab = wt.vocab;
++const dims = wt.dims;
++const Q4 = wt.Q4;
++
++/// Rows a fast pass takes at most (a shared verify pass: mtp.round_rows).
++pub const max_rows: usize = 64;
++/// The widest top_k it serves (cuda_mtp_draw.topk_max).
++pub const max_k: usize = 64;
++/// Kept columns a row holds; more: the row is scored in full.
++pub const cap: usize = 16384;
++
++fn envOn(name: [*:0]const u8, default: bool) bool {
++    const v = std.c.getenv(name) orelse return default;
++    return !std.mem.eql(u8, std.mem.span(v), "0");
++}
++
++/// On by default; TF_FLASHNEXT_HEAD_TWOSTAGE=0: off.
++pub fn enabled() bool {
++    return envOn("TF_FLASHNEXT_HEAD_TWOSTAGE", true);
++}
++
++/// Sampled top_k <= 64 draws on the two-stage head too (TF_FLASHNEXT_HEAD2_TOPK=1). Off by default: exact, but a seed
++/// k deep sets a low threshold, and at top_k 20 about 40% of rows fell back to the full row (slower than the full head).
++pub fn topkOn() bool {
++    return envOn("TF_FLASHNEXT_HEAD2_TOPK", false);
++}
++
++fn cint(v: usize) c_int {
++    return @intCast(v);
++}
++
++/// Device counters: [0] rows, [1] kept columns, [2] flagged rows, [3] passes, [4] checked rows that differ.
++const n_stats = 8;
++
++pub const Head2 = struct {
++    q4: Q4,
++    c: cuda.DeviceBuffer, // [vocab] fp32
++    seeds_v: cuda.DeviceBuffer, // [max_rows, max_k] bf16
++    seeds_c: cuda.DeviceBuffer, // [max_rows, max_k] i32
++    hn: cuda.DeviceBuffer, // [max_rows] fp32
++    thr: cuda.DeviceBuffer, // [max_rows] fp32
++    count: cuda.DeviceBuffer, // [max_rows] i32
++    flag: cuda.DeviceBuffer, // [max_rows] i32
++    cand: cuda.DeviceBuffer, // [max_rows, cap] i32
++    stats: cuda.DeviceBuffer, // [n_stats] u64
++    check: ?cuda.DeviceBuffer = null, // [max_rows, vocab] bf16 + 2 x [max_rows, 4] fp32 (TF_FLASHNEXT_HEAD2_CHECK)
++    module: cuda.Module,
++    topk_fn: cuda.Function,
++    best_fn: cuda.Function,
++    seed_fn: cuda.Function,
++    pick_fn: cuda.Function,
++    exact_fn: cuda.Function,
++    full_fn: cuda.Function,
++    stat_fn: cuda.Function,
++    argmax_fn: cuda.Function,
++    argmax_done_fn: cuda.Function,
++    blocks: u32,
++    show: bool,
++
++    /// The affine4 copy and its bounds from the checkpoint's BF16 head `bytes` ([vocab, dims] little-endian bf16).
++    pub fn load(gpa: std.mem.Allocator, driver: *cuda.Driver, bytes: []const u8) !*Head2 {
++        if (bytes.len != vocab * dims * 2) return error.UnexpectedTensor;
++        const words = try gpa.alloc(u8, vocab * dims / 2);
++        defer gpa.free(words);
++        const scales = try gpa.alloc(u8, vocab * dims / 16);
++        defer gpa.free(scales);
++        const biases = try gpa.alloc(u8, scales.len);
++        defer gpa.free(biases);
++        const c = try gpa.alloc(f32, vocab);
++        defer gpa.free(c);
++        const Work = struct {
++            bytes: []const u8,
++            words: []u8,
++            scales: []u8,
++            biases: []u8,
++            c: []f32,
++            r0: usize,
++            r1: usize,
++            failed: bool = false,
++            fn run(w: *@This()) void {
++                for (w.r0..w.r1) |i| w.failed = w.failed or !rowBound(w.bytes, w.words, w.scales, w.biases, w.c, i);
++            }
++        };
++        const threads = 16;
++        var works: [threads]Work = undefined;
++        var handles: [threads]?std.Thread = @splat(null);
++        for (&works, &handles, 0..) |*w, *h, t| {
++            w.* = .{ .bytes = bytes, .words = words, .scales = scales, .biases = biases, .c = c, .r0 = vocab * t / threads, .r1 = vocab * (t + 1) / threads };
++            h.* = std.Thread.spawn(.{}, Work.run, .{w}) catch blk: {
++                w.run();
++                break :blk null;
++            };
++        }
++        for (handles) |h| if (h) |th| th.join();
++        for (works) |w| if (w.failed) return error.UnexpectedTensor;
++        const h2 = try gpa.create(Head2);
++        errdefer gpa.destroy(h2);
++        h2.q4 = try wt.uploadQ4(gpa, driver, words, scales, biases, vocab, dims / 8);
++        errdefer h2.q4.free();
++        h2.c = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(c));
++        errdefer h2.c.free();
++        h2.seeds_v = try cuda.DeviceBuffer.alloc(driver, max_rows * max_k * 2);
++        h2.seeds_c = try cuda.DeviceBuffer.alloc(driver, max_rows * max_k * 4);
++        h2.hn = try cuda.DeviceBuffer.alloc(driver, max_rows * 4);
++        h2.thr = try cuda.DeviceBuffer.alloc(driver, max_rows * 4);
++        h2.count = try cuda.DeviceBuffer.alloc(driver, max_rows * 4);
++        h2.flag = try cuda.DeviceBuffer.alloc(driver, max_rows * 4);
++        h2.cand = try cuda.DeviceBuffer.alloc(driver, max_rows * cap * 4);
++        h2.stats = try cuda.DeviceBuffer.alloc(driver, n_stats * 8);
++        try driver.check(driver.api.cuMemsetD8_v2(h2.stats.ptr, 0, n_stats * 8), "cuMemsetD8");
++        h2.check = if (envOn("TF_FLASHNEXT_HEAD2_CHECK", false)) try cuda.DeviceBuffer.alloc(driver, max_rows * vocab * 2 + 2 * max_rows * 16) else null;
++        h2.show = envOn("TF_FLASHNEXT_HEAD2_STATS", false) or h2.check != null;
++        h2.module = try cuda.Module.load(driver, cuda.kernels.flashnext_mtp);
++        errdefer h2.module.unload();
++        h2.topk_fn = try h2.module.function("fn_row_topk");
++        h2.best_fn = try h2.module.function("fn_row_best");
++        h2.seed_fn = try h2.module.function("fn_head2_seed");
++        h2.pick_fn = try h2.module.function("fn_head2_pick");
++        h2.exact_fn = try h2.module.function("fn_head2_exact");
++        h2.full_fn = try h2.module.function("fn_head2_full");
++        h2.stat_fn = try h2.module.function("fn_head2_stats");
++        h2.argmax_fn = try h2.module.function("fn_head2_argmax");
++        h2.argmax_done_fn = try h2.module.function("fn_head2_argmax_done");
++        var dev: cuda.abi.Device = 0;
++        try driver.check(driver.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
++        var sms: c_int = 0;
++        try driver.check(driver.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev), "cuDeviceGetAttribute");
++        h2.blocks = @intCast(@max(sms, 1) * 8);
++        std.log.info("flashnext: two-stage head on: affine4 lm_head copy {d} MB beside the BF16 head (TF_FLASHNEXT_HEAD_TWOSTAGE=0: off)", .{(h2.q4.w.len + h2.q4.s.len + h2.q4.b.len + h2.c.len) >> 20});
++        return h2;
++    }
++
++    pub fn free(h2: *Head2, gpa: std.mem.Allocator) void {
++        h2.module.unload();
++        if (h2.check) |*b| b.free();
++        for ([_]*cuda.DeviceBuffer{ &h2.c, &h2.seeds_v, &h2.seeds_c, &h2.hn, &h2.thr, &h2.count, &h2.flag, &h2.cand, &h2.stats }) |b| b.free();
++        h2.q4.free();
++        gpa.destroy(h2);
++    }
++
++    /// `n` rows of the pass's head input (s.mixed, s.xsm) into `out` [n, vocab] as the BF16 head's scores for a draw of
++    /// up to `k` best: exact where they can matter, -inf elsewhere. `head` is the BF16 head (one slice, scale 1).
++    pub fn project(h2: *const Head2, pass: anytype, head: cuda.qmmf.Weight, out: u64, n: usize, k: usize) !void {
++        if (n == 0 or n > max_rows or k == 0 or k > max_k) return error.UnexpectedTensor;
++        const s = pass.s;
++        const st = pass.stream;
++        _ = try pass.lane(s.mixed, s.xsm, h2.q4, out, s.dummy, n, 1);
++        if (k == 1) {
++            // greedy: each row's best y4 column on many blocks (keys in seeds_v), then the seed columns
++            const keys = h2.seeds_v.ptr;
++            try st.d.check(st.d.api.cuMemsetD8Async(keys, 0, n * 8, st.handle), "cuMemsetD8Async");
++            var a: cuda.Args = .{};
++            a.add(out);
++            a.add(cint(vocab));
++            a.add(keys);
++            try cuda.launch.launch(h2.argmax_fn, .{ .grid = .{ .x = @intCast((vocab + 2047) / 2048), .y = @intCast(n) }, .block = .{ .x = 256 } }, st, &a);
++            var b: cuda.Args = .{};
++            b.add(keys);
++            b.add(cint(n));
++            b.add(h2.seeds_c.ptr);
++            try cuda.launch.launch(h2.argmax_done_fn, .{ .grid = .{ .x = 1 }, .block = .{ .x = 64 } }, st, &b);
++        } else {
++            var a: cuda.Args = .{};
++            a.add(out);
++            a.add(cint(vocab));
++            a.add(@as(c_longlong, vocab));
++            a.add(cint(k));
++            a.add(h2.seeds_v.ptr);
++            a.add(h2.seeds_c.ptr);
++            try cuda.launch.launch(h2.topk_fn, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 1024 } }, st, &a);
++        }
++        {
++            var a: cuda.Args = .{};
++            a.add(s.mixed);
++            a.add(cint(dims));
++            a.add(head.codes);
++            a.add(cint(dims));
++            a.add(head.scale);
++            a.add(h2.seeds_c.ptr);
++            a.add(cint(k));
++            a.add(h2.hn.ptr);
++            a.add(h2.thr.ptr);
++            a.add(h2.count.ptr);
++            a.add(h2.flag.ptr);
++            try cuda.launch.launch(h2.seed_fn, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 256 } }, st, &a);
++        }
++        {
++            var a: cuda.Args = .{};
++            a.add(out);
++            a.add(cint(vocab));
++            a.add(h2.c.ptr);
++            a.add(h2.hn.ptr);
++            a.add(h2.thr.ptr);
++            a.add(h2.cand.ptr);
++            a.add(cint(cap));
++            a.add(h2.count.ptr);
++            a.add(h2.flag.ptr);
++            try cuda.launch.launch(h2.pick_fn, .{ .grid = .{ .x = @intCast((vocab + 2047) / 2048), .y = @intCast(n) }, .block = .{ .x = 256 } }, st, &a);
++        }
++        inline for (.{ true, false }) |listed| {
++            var a: cuda.Args = .{};
++            a.add(s.mixed);
++            a.add(cint(dims));
++            a.add(head.codes);
++            a.add(cint(dims));
++            a.add(head.scale);
++            if (listed) {
++                a.add(h2.cand.ptr);
++                a.add(cint(cap));
++                a.add(h2.count.ptr);
++            }
++            a.add(h2.flag.ptr);
++            a.add(cint(n));
++            a.add(out);
++            a.add(cint(vocab));
++            try cuda.launch.launch(if (listed) h2.exact_fn else h2.full_fn, .{ .grid = .{ .x = h2.blocks }, .block = .{ .x = 256 } }, st, &a);
++        }
++        if (h2.check) |chk| {
++            // the full BF16 head into chk, both rows' fn_row_best, and a count of rows that differ
++            try pass.k.nativeMatmul(st, s.mixed, dims, n, head, chk.ptr, s.native_part, .bf16);
++            const ba = chk.ptr + max_rows * vocab * 2;
++            const bb = ba + max_rows * 16;
++            inline for (.{ .{ out, ba }, .{ chk.ptr, bb } }) |pair| {
++                var a: cuda.Args = .{};
++                a.add(pair[0]);
++                a.add(cint(vocab));
++                a.add(@as(c_longlong, vocab));
++                a.add(pair[1]);
++                try cuda.launch.launch(h2.best_fn, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 1024 } }, st, &a);
++            }
++            try h2.statLaunch(st, n, ba, bb);
++        } else if (h2.show) try h2.statLaunch(st, n, 0, 0);
++    }
++
++    fn statLaunch(h2: *const Head2, st: cuda.Stream, n: usize, ba: u64, bb: u64) !void {
++        var a: cuda.Args = .{};
++        a.add(h2.count.ptr);
++        a.add(h2.flag.ptr);
++        a.add(cint(n));
++        a.add(ba);
++        a.add(bb);
++        a.add(h2.stats.ptr);
++        try cuda.launch.launch(h2.stat_fn, .{ .grid = .{ .x = 1 }, .block = .{ .x = 64 } }, st, &a);
++    }
++
++    /// TF_FLASHNEXT_HEAD2_STATS: every 64th call (after a synchronize), the counters on stderr.
++    pub fn report(h2: *const Head2, st: cuda.Stream) void {
++        if (!h2.show) return;
++        const S = struct {
++            var calls: u64 = 0;
++        };
++        S.calls += 1;
++        if (S.calls % 64 != 0) return;
++        var v: [n_stats]u64 = undefined;
++        cuda.memory.download(st.d, h2.stats.ptr, std.mem.sliceAsBytes(&v)) catch return;
++        const rows = @max(v[0], 1);
++        std.debug.print("head2: passes {d} rows {d} kept/row {d:.1} max {d} flagged {d} ({d:.3}%) check-differs {d}\n", .{ v[3], v[0], @as(f64, @floatFromInt(v[1])) / @as(f64, @floatFromInt(rows)), v[5], v[2], 100.0 * @as(f64, @floatFromInt(v[2])) / @as(f64, @floatFromInt(rows)), v[4] });
++    }
++};
++
++/// The process's two-stage head, for report() from the draws (null: off).
++pub var current: ?*const Head2 = null;
++
++fn bf(bytes: []const u8, i: usize) f64 {
++    return @as(f32, @bitCast(@as(u32, std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little)) << 16));
++}
++
++/// Row i's affine4 codes (cuda_draft_affine.row, the draft head's recipe) and its bound c[i]; false: not finite.
++fn rowBound(bytes: []const u8, words: []u8, scales: []u8, biases: []u8, c: []f32, i: usize) bool {
++    const row = bytes[i * dims * 2 ..][0 .. dims * 2];
++    const wr = words[i * dims / 2 ..][0 .. dims / 2];
++    const sr = scales[i * dims / 16 ..][0 .. dims / 16];
++    const br = biases[i * dims / 16 ..][0 .. dims / 16];
++    affine.row(row, wr, sr, br) catch return false;
++    var e2: f64 = 0;
++    var a2: f64 = 0;
++    var w2: f64 = 0;
++    for (0..dims) |j| {
++        const g = j / 32;
++        const sv = bf(sr, g);
++        const bv = bf(br, g);
++        const q: f64 = @floatFromInt((wr[j / 2] >> @as(u3, @intCast((j % 2) * 4))) & 15);
++        const w = bf(row, j);
++        const e = w - (q * sv + bv);
++        const a = q * @abs(sv) + @abs(bv);
++        e2 += e * e;
++        a2 += a * a;
++        w2 += w * w;
++    }
++    const bound = (@sqrt(e2) + @sqrt(a2) / 256.0 + @sqrt(w2) / 4096.0) * (1.0 + 1e-6);
++    if (!std.math.isFinite(bound)) return false;
++    var f: f32 = @floatCast(bound);
++    if (@as(f64, f) < bound) f = std.math.nextAfter(f32, f, std.math.inf(f32));
++    c[i] = f;
++    return true;
++}
++
++test "a row's bound covers its quantization error" {
++    var bytes: [dims * 2]u8 = undefined;
++    for (0..dims) |j| std.mem.writeInt(u16, bytes[j * 2 ..][0..2], affine.bf16(@sin(@as(f32, @floatFromInt(j)) * 0.37) * 0.05), .little);
++    var words: [dims / 2]u8 = undefined;
++    var scales: [dims / 16]u8 = undefined;
++    var biases: [dims / 16]u8 = undefined;
++    var c: [1]f32 = undefined;
++    try std.testing.expect(rowBound(&bytes, &words, &scales, &biases, &c, 0));
++    try std.testing.expect(c[0] > 0 and c[0] < 1);
++}
+diff --git a/zig/src/families/flashnext/cuda_lanes_verify.zig b/zig/src/families/flashnext/cuda_lanes_verify.zig
+index baeaf4aa..d660a27e 100644
+--- a/zig/src/families/flashnext/cuda_lanes_verify.zig
++++ b/zig/src/families/flashnext/cuda_lanes_verify.zig
+@@ -3,6 +3,7 @@ const lanes = @import("lanes");
+ const prompt = @import("cuda_prompt.zig");
+ const mtp = @import("cuda_mtp.zig");
+ const be = lanes.backend;
++const draw = @import("cuda_mtp_draw.zig");
+ 
+ /// Windows a shared pass takes at most (a round's streams).
+ const round_streams = 32;
+@@ -25,6 +26,8 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
+             idss[n] = row_ids[drafted[at + n]][0..w.rows()];
+             rows += w.rows();
+         }
++        // each window's draws decide its head: greedy 1, a top_k <= 64 draw k, whole rows (masks, wider draws) 0
++        for (drafted[at..][0..n], ds[0..n]) |wi, d| d.head_k = headK(wins[wi]);
+         if (n == 1 or cap <= 1) {
+             // TF_FLASHNEXT_GRAPH_TAIL: draws' own condition for its row best, known before the pass
+             for (drafted[at..][0..n], ds[0..n]) |wi, d| d.best_ahead = @import("cuda_mtp_draw.zig").bestFirst(wins[wi].stream.sampling, wins[wi].masks);
+@@ -47,6 +50,16 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
+     }
+ }
+ 
++/// The two-stage head's k for a window's draws (cuda_head2.zig): 1 greedy, top_k for a candidates draw when
++/// TF_FLASHNEXT_HEAD2_TOPK=1, else 0 (whole rows).
++fn headK(w: be.Window) u8 {
++    if (w.masks.len != 0) return 0;
++    const sm = w.stream.sampling;
++    if (!mtp.isSampled(sm)) return 1;
++    if (draw.usable(sm.?) and @import("cuda_head2.zig").topkOn()) return @intCast(sm.?.top_k);
++    return 0;
++}
++
+ test {
+     _ = @import("cuda_lanes_verify_test.zig");
+ }
+diff --git a/zig/src/families/flashnext/cuda_launch.zig b/zig/src/families/flashnext/cuda_launch.zig
+index 9bfb8e28..efad103a 100644
+--- a/zig/src/families/flashnext/cuda_launch.zig
++++ b/zig/src/families/flashnext/cuda_launch.zig
+@@ -518,6 +518,7 @@ test {
+     _ = row_path;
+     _ = @import("cuda_mtp_check.zig");
+     _ = @import("cuda_draft_affine.zig");
++    _ = @import("cuda_head2.zig");
+     _ = @import("cuda_head.zig");
+     _ = @import("cuda_heads.zig");
+     _ = @import("cuda_batch_kernels.zig");
+diff --git a/zig/src/families/flashnext/cuda_mtp_draft.zig b/zig/src/families/flashnext/cuda_mtp_draft.zig
+index 0744b73b..1e703cc4 100644
+--- a/zig/src/families/flashnext/cuda_mtp_draft.zig
++++ b/zig/src/families/flashnext/cuda_mtp_draft.zig
+@@ -73,6 +73,8 @@ pub const Draft = struct {
+     gen: u64 = 0,
+     label: []const u8 = "unbound",
+     pooled_lane: bool = false,
++    /// The next verify's head: its draws' widest top_k (1: greedy) on the two-stage head (cuda_head2.zig); 0: the full head.
++    head_k: u8 = 0,
+     stream: ?cuda.Stream = null,
+     media: ?@import("cuda_media.zig").View = null,
+     gpa: std.mem.Allocator,
+diff --git a/zig/src/families/flashnext/cuda_mtp_draw.zig b/zig/src/families/flashnext/cuda_mtp_draw.zig
+index 8f7f2e35..3912a9c8 100644
+--- a/zig/src/families/flashnext/cuda_mtp_draw.zig
++++ b/zig/src/families/flashnext/cuda_mtp_draw.zig
+@@ -124,6 +124,7 @@ pub fn draws(h: *const mtp.Head, st: cuda.Stream, gpa: std.mem.Allocator, d: *mt
+     if (bestFirst(sm, masks) and !queued) try h.best(st, d.logits.ptr, vocab, vocab, n, d.best.ptr);
+     if (!mtp.isSampled(sm) and masks.len == 0) {
+         try st.synchronize();
++        if (@import("cuda_head2.zig").current) |h2| h2.report(st);
+         try checkBest(st, d, null);
+         for (pending[0..n], 0..) |*t, r| t.* = try full.pickBest(d.best_host[r * 4 ..][0..4].*);
+         @memcpy(out[0..n], pending[0..n]);
+diff --git a/zig/src/families/flashnext/cuda_mtp_ops.zig b/zig/src/families/flashnext/cuda_mtp_ops.zig
+index 19ef850f..ea6d1ecb 100644
+--- a/zig/src/families/flashnext/cuda_mtp_ops.zig
++++ b/zig/src/families/flashnext/cuda_mtp_ops.zig
+@@ -330,7 +330,7 @@ pub fn Ops(comptime Tri: type) type {
+             d.rows = n;
+             d.history = seq.history;
+             @memcpy(d.ids[0..n], ids);
+-            const hooks: batch.Hooks = .{ .logits = .all, .logits_out = d.logits.ptr, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .host_logits = @import("cuda_batch_state.zig").verifyHostLogits() };
++            const hooks: batch.Hooks = .{ .logits = .all, .logits_out = d.logits.ptr, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .host_logits = @import("cuda_batch_state.zig").verifyHostLogits(), .head_k = d.head_k };
+             try verifyTail(o, seq, d, ids, hooks, keeps);
+             d.open = keeps;
+         }
+@@ -356,7 +356,7 @@ pub fn Ops(comptime Tri: type) type {
+                 d.history = seq.history;
+                 @memcpy(d.ids[0..n], ids);
+                 if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.tail_at, seq.tail.ptr, ple_tail_n * wide * 2);
+-                w.* = .{ .seq = seq, .ids = ids, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .logits = d.logits.ptr };
++                w.* = .{ .seq = seq, .ids = ids, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .logits = d.logits.ptr, .head_k = d.head_k };
+             }
+             try o.e.windows(Tri, o.tri, wins, out);
+             var row0: usize = 0;
+@@ -415,6 +415,7 @@ pub fn Ops(comptime Tri: type) type {
+             return draw.draws(o.h, o.stream(), o.e.gpa, d, sm, masks, out);
+         }
+ 
++        /// draws for several windows of one verify group: their kernels, one synchronize, then each window's rows.
+         /// Keep the window's first `keep` rows (Python forward.commit) from its saved rows; a repeat is a no-op.
+         pub fn rollback(o: Self, seq: *prompt.Seq, d: *Draft, keep: usize) !void {
+             if (o.main) |m| return m.rollback(m.ptr, seq, d, keep);
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index 82cc3ddd..ba77c66b 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -107,6 +107,8 @@ pub const Engine = struct {
+     table: embed.Table,
+     mixer: HcW,
+     head_q: Q4,
++    /// The two-stage verify head (cuda_head2.zig), null: off.
++    head2: ?*@import("cuda_head2.zig").Head2,
+     eos: i64,
+     layers: [layers_n]Layer,
+     n_layers: usize,
+@@ -198,6 +200,12 @@ pub const Engine = struct {
+             e.head_q = try uploadQ4(gpa, driver, head_w.w, head_w.s, head_w.b, vocab, dims / 8);
+         }
+         errdefer e.head_q.free();
++        e.head2 = null;
++        if (head_tensor.dtype == .bf16 and world == 1 and !(try @import("cuda_head.zig").enabled()) and @import("cuda_head2.zig").enabled()) {
++            e.head2 = try @import("cuda_head2.zig").Head2.load(gpa, driver, head_tensor.bytes);
++            @import("cuda_head2.zig").current = e.head2;
++        }
++        errdefer if (e.head2) |h2| h2.free(gpa);
+         var pack_mod = try cuda.Module.load(driver, cuda.kernels.experts_pack);
+         defer pack_mod.unload();
+         const pack_fn = try pack_mod.function(weights.pack_symbol);
+@@ -247,6 +255,7 @@ pub const Engine = struct {
+         e.batch_k.deinit();
+         e.ngram.deinit();
+         for (e.layers[0..e.n_layers]) |*l| l.free(e.gpa);
++        if (e.head2) |h2| h2.free(e.gpa);
+         e.head_q.free();
+         e.mixer.free();
+         e.table.deinit();
+@@ -286,7 +295,7 @@ pub const Engine = struct {
+     /// The resident weights a pass reads, with the taught layers' pockets.
+     pub fn model(e: *Engine) batch.Model {
+         const m = e.pockets.mask();
+-        return .{ .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .collective = e.collective, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .ngram = &e.ngram, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null };
++        return .{ .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .collective = e.collective, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .head2 = e.head2, .ngram = &e.ngram, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null };
+     }
+ 
+     /// The weights a pass of streams that read the model as shipped reads (untaught): the pockets left out.
+diff --git a/zig/src/families/flashnext/cuda_prompt_windows.zig b/zig/src/families/flashnext/cuda_prompt_windows.zig
+index 601bfbd4..58c2b94c 100644
+--- a/zig/src/families/flashnext/cuda_prompt_windows.zig
++++ b/zig/src/families/flashnext/cuda_prompt_windows.zig
+@@ -21,13 +21,16 @@ pub fn forwardGraph(e: *Engine, comptime Tri: type, p: *batch.Pass(Tri), seq: *S
+ }
+ 
+ /// A stream's window in a shared pass: its rows, and where its rollback rows, hidden rows and scores go (0: none).
+-pub const Window = struct { seq: *Seq, ids: []const u32, keep: ?*const batch.Keep = null, streams: u64 = 0, logits: u64 = 0 };
++pub const Window = struct { seq: *Seq, ids: []const u32, keep: ?*const batch.Keep = null, streams: u64 = 0, logits: u64 = 0, head_k: u8 = 0 };
+ 
+ /// Several streams' windows in one batched pass, each row's bits its lone pass's; `out` holds every row's scores.
+ pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, out: u64) !void {
+     if (wins.len == 0) return error.UnexpectedTensor;
+     var total: usize = 0;
+     var cap: usize = 0;
++    // the pass's head: the widest draw's top_k, or the full head if any window needs whole rows
++    var head_k: u8 = wins[0].head_k;
++    for (wins) |w| head_k = if (head_k == 0 or w.head_k == 0) 0 else @max(head_k, w.head_k);
+     for (wins) |w| {
+         if (w.ids.len == 0 or w.seq.fed + w.ids.len > w.seq.cap) return error.UnexpectedTensor;
+         total += w.ids.len;
+@@ -65,7 +68,7 @@ pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, o
+         .m = if (reads == .none) e.shipped() else e.model(),
+         .seq = lanes[0].seq,
+         .lanes = lanes,
+-        .hooks = .{ .logits = .all, .logits_out = out },
++        .hooks = .{ .logits = .all, .logits_out = out, .head_k = head_k },
+     };
+     const media = for (wins) |w| {
+         if (w.seq.media != null) break true;
+@@ -73,7 +76,7 @@ pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, o
+     if (window_graph.enabled() and reads == .none and p.m.pocket == null and e.collective == null and !media) {
+         // on one GPU: staged, then the pass as a graph keyed by every lane's buffers
+         const attn = @import("cuda_batch_lanes.zig").useAttn(&p, ids.len);
+-        const key = window_graph.SharedKey.init(lanes, s, scores, @intFromPtr(p.m.layers.ptr), out, attn);
++        const key = window_graph.SharedKey.init(lanes, s, scores, @intFromPtr(p.m.layers.ptr), out, attn, head_k);
+         try window_graph.stageWindow(&p, ids, 0);
+         try e.graphs.shared.run(e.gpa, e.stream.*, key, window_graph.Chunk(batch.Pass(Tri)){ .p = &p, .ids = ids, .pos0 = 0 });
+     } else try p.chunk(ids, 0, null);
+diff --git a/zig/src/families/flashnext/cuda_window_graph.zig b/zig/src/families/flashnext/cuda_window_graph.zig
+index 066322cf..7304911d 100644
+--- a/zig/src/families/flashnext/cuda_window_graph.zig
++++ b/zig/src/families/flashnext/cuda_window_graph.zig
+@@ -135,6 +135,7 @@ pub const Key = struct {
+             const tv = tail.values();
+             h.values(&tv);
+         }
++        h.fixed(hooks.head_k);
+         return .{ .rows = @intCast(rows), .shape = h.shape.final(), .moving = h.moving.final() };
+     }
+ };
+@@ -164,8 +165,9 @@ pub const SharedKey = struct {
+     shape: u64,
+     moving: u64,
+ 
+-    pub fn init(lanes: []const parts.Lane, s: *const parts.Scratch, scores: u64, model: u64, out: u64, attn: bool) SharedKey {
++    pub fn init(lanes: []const parts.Lane, s: *const parts.Scratch, scores: u64, model: u64, out: u64, attn: bool, head_k: u8) SharedKey {
+         var h: Hash = .{};
++        h.fixed(head_k);
+         var rows: usize = 0;
+         for (lanes) |l| {
+             h.fixed(l.rows);
+diff --git a/zig/src/families/flashnext/cuda_window_graph_test.zig b/zig/src/families/flashnext/cuda_window_graph_test.zig
+index 4183d94e..b934dec7 100644
+--- a/zig/src/families/flashnext/cuda_window_graph_test.zig
++++ b/zig/src/families/flashnext/cuda_window_graph_test.zig
+@@ -366,7 +366,7 @@ fn sharedKey(lanes: []const parts.Lane) wg.SharedKey {
+     var s: parts.Scratch = undefined;
+     s.h = 0x3000;
+     s.cap = 64;
+-    return .init(lanes, &s, 0x5000, 0x4000, 0x6000, false);
++    return .init(lanes, &s, 0x5000, 0x4000, 0x6000, false, 0);
+ }
+ 
+ test "shared window keys: any lane's layer at a new address is a new key on the same slot; equal tables equal keys" {

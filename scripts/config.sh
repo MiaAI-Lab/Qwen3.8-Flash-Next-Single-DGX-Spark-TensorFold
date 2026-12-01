@@ -161,21 +161,53 @@ export TF_FLASHNEXT_WINDOW_CHECK="${TF_FLASHNEXT_WINDOW_CHECK:-1}"
 #   - TF_FLASHNEXT_PREFILL_MTP_LEAN=1 (#4529, fixed upstream in v1.3.7 by #5358 / #5332): skips unused MTP attention/MoE during prefill
 #     while bounding lean pieces to fit s.part without growing shared scratch.
 #   - TF_FLASHNEXT_ATTN_LANES=1 (extended to fp8 KV by patch 0003, with fast bit-exact kv8_widen8): one-launch shared-round attention.
-#   - TF_FLASHNEXT_FUSED_SPLIT=1 (upstream GB10 win, with patch 0007 keeping grouped MXFP8 shared_expert gate+up below 2,048 + strided shared_down).
-#   - TF_FLASHNEXT_PDL=1 (patch 0008): Blackwell programmatic dependent launch on qmmf decode lanes.
+#   - TF_FLASHNEXT_FUSED_SPLIT=1 (upstream GB10 win, with patch 0014 keeping grouped MXFP8 shared_expert gate+up below 2,048 + 0006 strided shared_down).
+#   - TF_FLASHNEXT_PDL=1 (patch 0015): Blackwell programmatic dependent launch on qmmf decode lanes.
 export TF_FLASHNEXT_PREFILL_MTP_LEAN="${TF_FLASHNEXT_PREFILL_MTP_LEAN:-1}"
 export TF_FLASHNEXT_ATTN_LANES="${TF_FLASHNEXT_ATTN_LANES:-1}"
 export TF_FLASHNEXT_FUSED_SPLIT="${TF_FLASHNEXT_FUSED_SPLIT:-1}"
 export TF_FLASHNEXT_PDL="${TF_FLASHNEXT_PDL:-1}"
-# Prefill (patches 0004 + 0007): prompt passes run MXFP8 projections 640 columns or wider (including shared_expert gate/up/down, with direct
+# Patches 0006, 0007 and 0009: the same bits as the kernels they replace (tools/exact.py hashes unchanged), 0 restores the old path.
+# HC_UPMIX: the hyper-connection up-projection mixes its own rows in its epilogue, so the [M, 10240] up rows never reach memory
+# (0006; the MXFP8 shared expert's down also writes its slot directly). HEAD_TWOSTAGE: the verify pass's lm_head in two exact
+# stages (0007, composed with v1.3.7's batched drawsMany). ATTN_RAW: prompt attention over the fp8 KV cache stages the raw codes
+# and converts in registers via native sm_121a e4m3x2->bf16x2 (0009, with KV_DTYPE=fp8).
+export TF_FLASHNEXT_HC_UPMIX="${TF_FLASHNEXT_HC_UPMIX:-1}"
+export TF_FLASHNEXT_HEAD_TWOSTAGE="${TF_FLASHNEXT_HEAD_TWOSTAGE:-1}"
+export TF_FLASHNEXT_ATTN_RAW="${TF_FLASHNEXT_ATTN_RAW:-1}"
+# Patch 0012 and the page cache (wave 8; the same bits, tools/exact.py hashes unchanged): WARM_ASYNC issues the next prompt chunk's n-gram
+# file hints (WARM_AHEAD) on a helper thread joined before the pass returns, instead of before the chunk launches (a 120-160 ms host gap
+# a chunk): +6% prefill at 16k tokens on fresh prompts, 0 restores the synchronous hints. TABLE_WARM reads the 26.8 GiB n-gram table
+# into the page cache after load (a background read of about 40 s; the cache gives it back under memory pressure, and `free` shows it
+# as buff/cache): a decode or prefill of text it has not seen reads RAM, not the NVMe; 0 leaves the table to the page cache's own pace.
+export TF_FLASHNEXT_WARM_ASYNC="${TF_FLASHNEXT_WARM_ASYNC:-1}"
+export TF_FLASHNEXT_TABLE_WARM="${TF_FLASHNEXT_TABLE_WARM:-1}"
+# Prefill (patches 0004 + 0014): prompt passes run MXFP8 projections 640 columns or wider (including shared_expert gate/up/down, with direct
 # strided FP32 down_proj into y's slot and zero sharedScatter) on the 128 x 128 relaxed tile (one fp32 sum over K; calls of 128 rows or fewer
 # take its 64 x 64 form, same bits). Changes prompt numbers within the exact kernels' rounding bound; each row's bits stay independent of chunk,
 # drafting and batching. 0 keeps the exact kernels.
 export TF_FLASHNEXT_PROMPT_MX128="${TF_FLASHNEXT_PROMPT_MX128:-640}"
-# Prefill (patch 0008): prompt passes run NVFP4 routed experts on BF16 scale-folded K32 tiles (FACT=false, 64-row RT=4 down_f32, one fp32 mma
+# Prefill (patch 0015): prompt passes run NVFP4 routed experts on BF16 scale-folded K32 tiles (FACT=false, 64-row RT=4 down_f32, one fp32 mma
 # chain over K; decode and verify keep the exact factored kernels). Each row's bits stay independent of chunk, drafting and batching; 0 keeps
 # the exact factored K32 tiles.
 export TF_FLASHNEXT_PROMPT_EXPERT_FAST="${TF_FLASHNEXT_PROMPT_EXPERT_FAST:-1}"
+# Opt-in W4A4 (patch 0008): =1 runs the prompt passes' routed MoE gate_up on Blackwell's block-scaled FP4 mma (sm_121a mxf4nvf4,
+# activations quantized to NVFP4). It changes the numbers (exact.py hashes differ); 0 keeps them.
+export TF_FLASHNEXT_PROMPT_FP4_TC="${TF_FLASHNEXT_PROMPT_FP4_TC:-0}"
+# Opt-in (patch 0010): =1 scores the QSA indexer of prompt passes on bf16 tensor cores (mma m16n8k16, fp32 accumulate): about 3x the
+# scores kernel. Same products, another add order, so a near-tie at the top-512 cut can go the other way and replies can differ from
+# the exact path (tools/exact.py self-consistency still holds); 0 keeps the exact bits.
+export TF_FLASHNEXT_QSA_TC="${TF_FLASHNEXT_QSA_TC:-0}"
+# Opt-in (patch 0011): =1 runs the DeltaNet recurrence of prompt passes of 128 rows or more chunkwise (the WY form, 16-row chunks, bf16
+# tensor cores with fp32 accumulation and hi/lo operands, the triangular solve and decays in fp32). Another order of sums, so outputs
+# differ from the exact path by bf16 rounding flips; decode, verify passes, passes with a prompt-cache mark inside and short passes
+# keep the exact kernel. 0 keeps the exact bits.
+export TF_FLASHNEXT_GDN_WY="${TF_FLASHNEXT_GDN_WY:-0}"
+# Opt-in (patch 0013): =1 stores the MoE slots (each routed expert's output row and the shared expert's) in bf16 in passes of 256 rows or
+# more: the NVFP4 down tile and the MXFP8 shared down write half the bytes and the hyper-connection write-back reads half. Smaller passes
+# keep fp32 rows and the write-back rounds each slot to bf16 as it reads it, so a row's bits still do not depend on the pass it lands in
+# (replies stay independent of drafting, chunking and batching). It changes the numbers (every pass rounds the slots); 0 keeps the exact bits.
+export TF_FLASHNEXT_MOE_B16="${TF_FLASHNEXT_MOE_B16:-0}"
 # The draft chain stops on the running product of its draft probabilities: keep draft j while p1*...*pj >= 0.4 (TensorFold's default
 # TF_FLASHNEXT_CONFIDENCE, the rule patch 0017 restored). Since v1.3.7 (#5265) greedy chains beside other open streams use the same rule
 # (TF_FLASHNEXT_SHARED_DRAFTS was retired upstream). Only draft rows change.

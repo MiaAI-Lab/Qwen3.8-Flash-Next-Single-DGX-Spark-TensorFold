@@ -1,0 +1,509 @@
+diff --git a/docs/recipes/flash-next-cuda.md b/docs/recipes/flash-next-cuda.md
+index 3f5b706e..fc9aa07c 100644
+--- a/docs/recipes/flash-next-cuda.md
++++ b/docs/recipes/flash-next-cuda.md
+@@ -68,6 +68,14 @@ a reply still does not depend on chunking, cached prefixes, drafts or concurrenc
+ it is W4A4 arithmetic: replies differ from the W4A16 ones. On a GB10 it cuts the 16k prompt's routed gate-up from
+ about 1.17 s to 0.6 s; decode gets slightly slower. Opt-in only.
+ 
++Prompt attention over `--kv-cache fp8` (`fn_attn_fused_kv8_raw`, flashnext_attn_raw.cuh) stages a tile's key and value
++codes raw in shared memory (cp.async, separate buffers, swizzled, four blocks a multiprocessor) and widens each mma
++fragment as it loads it, instead of widening whole tiles into one bf16 buffer. The products, the k16 sums, the online
++softmax and every rounding are fn_attn_fused_kv8's, so replies keep their bits; `TF_FLASHNEXT_ATTN_RAW=0` runs the old
++kernel for an A/B. flashnext_attn builds arch-specific (sm_121a): its fp8 pair decode is one `cvt.rn.bf16x2.e4m3x2` there
++(the same bits as the half/fp32 path on every code pair and scale). On a GB10, the fused prompt attention drops by about
++a quarter (16k prompt: 0.58 s to about 0.43 s).
++
+ `tf-cuda-test nvfp4-fact` compares both prompt forms with the decode bytes on skewed routes, row and column tails,
+ odd K32 groups and shared-expert skips. The normal CUDA kernel contract adds both replacement kernels and their
+ rounding-order controls. Their compiler resource slots remain pending until measured for each served SM.
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index 417b08c3..5d7f7d8f 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -70,7 +70,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "experts_rows", .flags = &.{"-O3"} }, // experts.cu's decode sums over a window or prompt chunk's rows
+     .{ .name = "route_rows", .flags = glue }, // ours: router logits and softmax top-k rows (cuda/route_rows.zig)
+     .{ .name = "flashnext_hc", .flags = glue }, // ours: Flash Next's hyper-connection and n-gram glue
+-    .{ .name = "flashnext_attn", .flags = glue }, // ours: Flash Next's attention glue and its indexer's pooling and scores
++    .{ .name = "flashnext_attn", .flags = glue, .arch_specific = true }, // ours: Flash Next's attention glue and its indexer's pooling and scores (sm_121a: the fp8 caches' one-instruction pair decode)
+     .{ .name = "experts3", .flags = &.{"-O3"} }, // ours: 3-bit experts on experts.cu's steps, nibble words from planes
+     .{ .name = "experts3_prefill", .flags = &.{"-O3"} },
+     .{ .name = "moe", .flags = &.{"-O3"} }, // cuda/moe.py: softmax top-k routing with a sigmoid-gated shared expert
+diff --git a/zig/kernels/cuda/flashnext_attn.cu b/zig/kernels/cuda/flashnext_attn.cu
+index 2906d14c..5c0642bc 100644
+--- a/zig/kernels/cuda/flashnext_attn.cu
++++ b/zig/kernels/cuda/flashnext_attn.cu
+@@ -33,6 +33,27 @@ __device__ __forceinline__ float rope(float xn, float xpn, int d, int half, int
+     return d < half ? __fsub_rn(__fmul_rn(xn, c), __fmul_rn(xpn, s)) : __fadd_rn(__fmul_rn(xpn, s), __fmul_rn(xn, c));
+ }
+ 
++// tf_exp without its early returns: the same polynomial and scaling for every x, then the special cases chosen by select,
++// so a thread's independent exponentials interleave. The same bits as tf_exp on all 2^32 floats (wave4 bench/et.cu).
++__device__ __forceinline__ float exp_sel(float x) {
++    const float j = __fsub_rn(__fmaf_rn(x, 0x1.715476p+0f, 0x1.8p+23f), 0x1.8p+23f);
++    float f = __fmaf_rn(j, -0x1.62e4p-1f, x);
++    f = __fmaf_rn(j, -0x1.7f7d1cp-20f, f);
++    float p = 0x1.a01a02p-13f;
++    p = __fmaf_rn(p, f, 0x1.6c16c2p-10f);
++    p = __fmaf_rn(p, f, 0x1.111112p-7f);
++    p = __fmaf_rn(p, f, 0x1.555556p-5f);
++    p = __fmaf_rn(p, f, 0x1.555556p-3f);
++    p = __fmaf_rn(p, f, 0.5f);
++    p = __fmaf_rn(p, f, 1.0f);
++    p = __fmaf_rn(p, f, 1.0f);
++    const int i = static_cast<int>(j);
++    const float a = __int_as_float(i > 0 ? 0x7f000000 : 0x02000000);
++    const float b = __int_as_float(i > 0 ? i << 23 : (i + 250) << 23);
++    const float y = __fmul_rn(__fmul_rn(p, a), b);
++    return x != x ? x : (x > 104.0f ? __int_as_float(0x7f800000) : (x < -104.0f ? 0.0f : y));
++}
++
+ using qmm_frag::ldmatrix4t;
+ 
+ __device__ __forceinline__ int partner(int d, int half) {
+@@ -82,10 +103,26 @@ __device__ __forceinline__ void kv8_store(unsigned char* __restrict__ KC, unsign
+     if (d == 0) *reinterpret_cast<uint4*>(KC + slot * KS + HD) = make_uint4(static_cast<unsigned>(ek) << 23, static_cast<unsigned>(ev) << 23, 0u, 0u);
+ }
+ 
+-// Eight e4m3 codes (two words of a row) times s (fp32 power-of-two scale bits) as eight bf16 (one 16-byte store).
+-// For biased scale exponents <= 134 (scale <= 2^7, amax <= 57,344), fp8pair_unit folds 2^(ek - 7) in one bf16x2 FMA;
+-// larger exponents fall back to fp32 so every valid exponent in [1, 254] keeps the exact same bits.
++// Eight e4m3 codes (two words of a row) times s_bits (fp32 power-of-two scale bits) as eight bf16 (one 16-byte store).
++// sm_120 family targets (nvcc 13.2+): cvt.rn.bf16x2.e4m3x2 and one bf16x2 fma by s give the exact same bits on every code pair and scale.
++#if defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1200 && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1302)
++#define FN_KV8_NATIVE 1
++#else
++#define FN_KV8_NATIVE 0
++#endif
++#if FN_KV8_NATIVE
++__device__ __forceinline__ uint32_t kv8_pair(uint32_t h, uint32_t s2) {
++    uint32_t r;
++    asm("{ .reg .b16 a; cvt.u16.u32 a, %1; cvt.rn.bf16x2.e4m3x2 %0, a; }" : "=r"(r) : "r"(h));
++    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(r), "r"(s2), "r"(0x80008000u));
++    return r;
++}
++#endif
+ __device__ __forceinline__ uint4 kv8_widen8(uint32_t w0, uint32_t w1, uint32_t s_bits) {
++#if FN_KV8_NATIVE
++    const uint32_t s2 = (s_bits >> 16) * 0x10001u;
++    return make_uint4(kv8_pair(w0, s2), kv8_pair(w0 >> 16, s2), kv8_pair(w1, s2), kv8_pair(w1 >> 16, s2));
++#else
+     const uint32_t ek = s_bits >> 23;
+     if (ek <= 134u) {
+         const uint32_t u = (ek + 120u) << 7;
+@@ -105,6 +142,7 @@ __device__ __forceinline__ uint4 kv8_widen8(uint32_t w0, uint32_t w1, uint32_t s
+         out[i] = *reinterpret_cast<const uint32_t*>(&b);
+     }
+     return r;
++#endif
+ }
+ 
+ }  // namespace fn_attn
+@@ -239,7 +277,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_gate(const __nv_bfloat
+     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+     const float o = bf(O[(static_cast<long long>(r) * NQ + h) * HD + d]);
+     const float g = bf(P[static_cast<long long>(r) * PW + h * 2 * HD + HD + d]);
+-    const float out = rbf(__fdiv_rn(o, __fadd_rn(1.0f, tf_exp(-g))));
++    const float out = rbf(__fdiv_rn(o, __fadd_rn(1.0f, exp_sel(-g))));
+     OUT[static_cast<long long>(r) * NQ * HD + h * HD + d] = __float2bfloat16_rn(out);
+     const float sum = warp_sum(out);
+     if ((d & 31) == 0) XS[static_cast<long long>(r) * (NQ * HD / 32) + h * (HD / 32) + d / 32] = sum;
+@@ -542,7 +580,7 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
+             const float tm = fmaxf(fmaxf(red_m[0][row], red_m[1][row]), fmaxf(red_m[2][row], red_m[3][row]));
+             const bool active = tm != -INFINITY;
+             next_m[h] = active ? fmaxf(m[h], tm) : m[h];
+-            alpha[h] = active ? (m[h] == -INFINITY ? 0.0f : tf_exp(__fsub_rn(m[h], next_m[h]))) : 1.0f;
++            alpha[h] = active ? (m[h] == -INFINITY ? 0.0f : exp_sel(__fsub_rn(m[h], next_m[h]))) : 1.0f;
+             rows[h] = 0.0f;
+         }
+ #pragma unroll
+@@ -550,7 +588,7 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
+ #pragma unroll
+             for (int e = 0; e < 4; ++e) {
+                 const int h = e >> 1;
+-                const float p = s[jt][e] == -INFINITY ? 0.0f : tf_exp(__fsub_rn(s[jt][e], next_m[h]));
++                const float p = s[jt][e] == -INFINITY ? 0.0f : exp_sel(__fsub_rn(s[jt][e], next_m[h]));
+                 rows[h] = __fadd_rn(rows[h], p);
+                 ps[g + 8 * h][warp * 8 * JT + jt * 8 + 2 * t + (e & 1)] = __float2bfloat16_rn(p);
+             }
+@@ -591,8 +629,8 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
+         for (int h = 0; h < 2; ++h) {
+             const bool active = l[h] > 0.0f;
+             const float next = active ? fmaxf(mm[h], m[h]) : mm[h];
+-            const float a = active ? (mm[h] == -INFINITY ? 0.0f : tf_exp(__fsub_rn(mm[h], next))) : 1.0f;
+-            const float bb = active ? tf_exp(__fsub_rn(m[h], next)) : 0.0f;
++            const float a = active ? (mm[h] == -INFINITY ? 0.0f : exp_sel(__fsub_rn(mm[h], next))) : 1.0f;
++            const float bb = active ? exp_sel(__fsub_rn(m[h], next)) : 0.0f;
+ #pragma unroll
+             for (int q = 0; q < 8; ++q)
+ #pragma unroll
+@@ -740,8 +778,8 @@ __device__ __forceinline__ void fn_attn_merge_body(const float* __restrict__ PO,
+             const float cm = PM[base], cl = PL[base], co = PO[base * HD + d];
+             const bool active = cl > 0.0f;
+             const float next = active ? fmaxf(m, cm) : m;
+-            const float a = active ? (m == -INFINITY ? 0.0f : tf_exp(__fsub_rn(m, next))) : 1.0f;
+-            const float b = active ? tf_exp(__fsub_rn(cm, next)) : 0.0f;
++            const float a = active ? (m == -INFINITY ? 0.0f : exp_sel(__fsub_rn(m, next))) : 1.0f;
++            const float b = active ? exp_sel(__fsub_rn(cm, next)) : 0.0f;
+             o = __fmaf_rn(co, b, __fmul_rn(o, a));
+             l = __fmaf_rn(cl, b, __fmul_rn(l, a));
+             m = next;
+@@ -758,6 +796,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_merge(const float* __r
+     fn_attn_merge_body(PO, PM, PL, POS0, OUT, NKR, SPR, H, HK, G, CH, NCH, QSA);
+ }
+ 
++#include "flashnext_attn_raw.cuh"
+ #include "flashnext_qsa_tile.cuh"
+ 
+ // The indexer scores 8 rows a block, every head, the sums in fn_qsa_scores' order (its bits).
+diff --git a/zig/kernels/cuda/flashnext_attn_raw.cuh b/zig/kernels/cuda/flashnext_attn_raw.cuh
+new file mode 100644
+index 00000000..e501038e
+--- /dev/null
++++ b/zig/kernels/cuda/flashnext_attn_raw.cuh
+@@ -0,0 +1,278 @@
++// fn_attn_fused_kv8's sums with the fp8 codes staged raw (prompt rows): its bits, no widening pass, separate key and value
++// buffers.
++//
++// attn_chunks<1, true, true, false, true> loads a tile's codes into registers, widens them (times the key's scale) into one
++// bf16 buffer, keys first and then values, so a tile waits on two widening passes and five barriers. Here the codes go to
++// shared memory as they are (cp.async, the keys' and the values' own buffers) and each warp widens the fragments it feeds
++// to the mma, with kv8_widen8's exact steps (e4m3 to bf16, times the key's scale; kv8_pair):
++//  - scores: ldmatrix of the raw keys gives a lane bytes 4t..4t+3 of its key's 16-code step, the dims (4t, 4t+1) and
++//    (4t+2, 4t+3); the queries are staged with the same dims at the same mma positions (position 2t + j holds dim 4t + j,
++//    position 8 + 2t + j dim 4t + 2 + j, within each 16), so every product is attn_chunks' and each k16 step sums the same
++//    sixteen products (the mma's sum does not depend on their positions: 0 of 2.1e9 outputs differ, wave4 bench/mt.cu);
++//  - values: ldmatrix.trans of the raw values gives a lane keys (2t, 2t+1) and (2t + 8, 2t + 9) at two adjacent dims, one
++//    prmt splits them into the two dims' B fragments: the k positions are attn_chunks' own, only which accumulator holds
++//    which dim moves.
++// Everything else (the queries, the online softmax, the chunk merge, every rounding) is attn_chunks'.
++#pragma once
++
++namespace fn_attn_raw {
++
++using namespace fn_attn;
++// Shared rows are unpadded, their 16-byte pieces XOR-swizzled (conflict-free ldmatrix), so four blocks fit a multiprocessor.
++// The queries hold G rows; the mma's rows past G read row i - 8 (any row: their sums are never written).
++constexpr int QB = HD * 2;   // a query row's bytes (bf16, permuted dims)
++constexpr int CB = HD;       // a key's or value's codes
++
++// dynamic shared bytes: the queries, the keys' codes, their (s_k, s_v), the values' codes, the probabilities
++__host__ __device__ constexpr unsigned smem_bytes(int g) { return g * QB + TK * CB + TK * 8 + TK * CB + QR * TK * 2; }
++
++__device__ __forceinline__ unsigned swz(int row, int piece) { return static_cast<unsigned>(piece ^ (row & 7)) * 16u; }
++__device__ __forceinline__ void cp8z(void* dst, const void* src, bool read) {
++    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(static_cast<unsigned>(__cvta_generic_to_shared(dst))), "l"(src), "r"(read ? 8 : 0));
++}
++
++__device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t sel) {
++    uint32_t r;
++    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(sel));
++    return r;
++}
++__device__ __forceinline__ uint32_t bf2(float s) { return (__float_as_uint(s) >> 16) * 0x10001u; }  // (s, s), s a power of two or 0
++__device__ __forceinline__ uint32_t bf2(float lo, float hi) { return (__float_as_uint(lo) >> 16) | (__float_as_uint(hi) & 0xFFFF0000u); }
++
++__device__ __forceinline__ void ldsm4(uint32_t* r, const void* p) {
++    const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
++    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
++}
++__device__ __forceinline__ void ldsm4t(uint32_t* r, const void* p) {
++    const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
++    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
++}
++
++#if FN_KV8_NATIVE
++__device__ __forceinline__ uint32_t pair(uint32_t h, uint32_t s2) { return kv8_pair(h, s2); }
++#else
++__device__ __forceinline__ uint32_t pair(uint32_t h, uint32_t s2) {  // kv8_widen8's steps on one code pair, scales (lo, hi)
++    const float2 f = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(h & 0xFFFFu), __NV_E4M3)));
++    const __nv_bfloat162 b = __floats2bfloat162_rn(__fmul_rn(f.x, __uint_as_float(s2 << 16)), __fmul_rn(f.y, __uint_as_float(s2 & 0xFFFF0000u)));
++    return *reinterpret_cast<const uint32_t*>(&b);
++}
++#endif
++
++__device__ __forceinline__ void fused_kv8(const __nv_bfloat16* __restrict__ Q, const unsigned char* __restrict__ KC,
++                                          const unsigned char* __restrict__ VC, const int* __restrict__ POS0,
++                                          __nv_bfloat16* __restrict__ OUT, const int* __restrict__ IDS,
++                                          const int* __restrict__ NKR, const int* __restrict__ SPR, int H, int HK, int G,
++                                          int CH, float SCALE, int IDW, int QSA) {
++    extern __shared__ __align__(16) unsigned char smem_raw[];
++    unsigned char* qs = smem_raw;                     // [G][QB]
++    unsigned char* ks = qs + G * QB;                  // [TK][CB]
++    float2* kscale = reinterpret_cast<float2*>(ks + TK * CB);  // [TK] (s_k, s_v)
++    unsigned char* vs = reinterpret_cast<unsigned char*>(kscale + TK);  // [TK][CB]
++    unsigned char* ps = vs + TK * CB;                 // [QR][TK] bf16, pieces swizzled by (row >> 1) & 3
++    auto ps_at = [&](int row, int col) { return ps + row * (TK * 2) + (((col >> 3) ^ ((row >> 1) & 3)) * 16) + (col & 7) * 2; };
++    __shared__ float red_m[4][QR], red_l[4][QR];
++    __shared__ int key_ids[TK];
++    const int r = blockIdx.x, hk = blockIdx.y;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
++    int n = POS0[0] + r + 1;
++    bool sparse = false;
++    if (QSA) {
++        sparse = SPR[r] != 0;
++        if (sparse) n = NKR[r];
++    }
++    const int* ids_row = IDS + static_cast<long long>(r) * IDW;
++    // the queries, each 16-dim step's words reordered (dims 0,1 4,5 8,9 12,13 | 2,3 6,7 10,11 14,15): rows past G zero
++    for (int e = threadIdx.x; e < G * HD / 16; e += blockDim.x) {
++        const int i = e / (HD / 16), sg = e % (HD / 16);
++        const uint4* src = reinterpret_cast<const uint4*>(Q + (static_cast<long long>(r) * H + hk * G + i) * HD + 16 * sg);
++        const uint4 lo = src[0], hi = src[1];
++        *reinterpret_cast<uint4*>(qs + i * QB + swz(i, 2 * sg)) = make_uint4(lo.x, lo.z, hi.x, hi.z);
++        *reinterpret_cast<uint4*>(qs + i * QB + swz(i, 2 * sg + 1)) = make_uint4(lo.y, lo.w, hi.y, hi.w);
++    }
++    const int qrow = lane % 16 < G ? lane % 16 : (lane % 16 >= 8 && lane % 16 - 8 < G ? lane % 16 - 8 : lane % 16 % G);
++    const unsigned char* qrow_p = qs + qrow * QB;
++    // a tile's keys (codes and their row's scales: 17 16-byte pieces a key) or values (16), ids from key_ids
++    auto load_k = [&]() {
++#pragma unroll
++        for (int i = 0; i < TK * (HD / 16) / 128; ++i) {
++            const int e = threadIdx.x + i * 128, k = e / (HD / 16), c = e % (HD / 16), key = key_ids[k];
++            qmm_frag::cp16z(ks + k * CB + swz(k, c), KC + (static_cast<long long>(max(key, 0)) * HK + hk) * KS + 16 * c, key >= 0);
++        }
++        if (threadIdx.x < TK) {
++            const int key = key_ids[threadIdx.x];
++            cp8z(&kscale[threadIdx.x], KC + (static_cast<long long>(max(key, 0)) * HK + hk) * KS + HD, key >= 0);
++        }
++        qmm_frag::commit();
++    };
++    auto load_v = [&]() {
++#pragma unroll
++        for (int i = 0; i < TK * (HD / 16) / 128; ++i) {
++            const int e = threadIdx.x + i * 128, k = e / (HD / 16), c = e % (HD / 16), key = key_ids[k];
++            qmm_frag::cp16z(vs + k * CB + swz(k, c), VC + (static_cast<long long>(max(key, 0)) * HK + hk) * HD + 16 * c, key >= 0);
++        }
++        qmm_frag::commit();
++    };
++    float mm[2] = {-INFINITY, -INFINITY}, ll[2] = {0.0f, 0.0f}, oo[8][4] = {};
++    const int chunks = (n + CH - 1) / CH;
++    for (int cc = 0; cc < chunks; ++cc) {
++        const int start = cc * CH;
++        const int keys = min(n - start, CH);
++        auto id_of = [&](int k) {
++            const int ki = start + k;
++            return ki < n ? (sparse ? ids_row[ki] : ki) : -1;
++        };
++        float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
++        float o[8][4] = {};
++        if (threadIdx.x < TK) key_ids[threadIdx.x] = id_of(threadIdx.x);
++        __syncthreads();
++        load_k();
++        load_v();
++        int pre = threadIdx.x < TK && TK < keys ? id_of(TK + threadIdx.x) : -1;  // the next tile's id
++        for (int t0 = 0; t0 < keys; t0 += TK) {
++            const bool more = t0 + TK < keys;
++            qmm_frag::wait<1>();                  // this tile's keys (its values may still be in flight)
++            __syncthreads();                      // B1
++            // scores: warp's 8 keys, 16 k16 steps in order, four steps an ldmatrix of raw codes
++            const uint32_t sk2 = bf2(kscale[warp * 8 + g].x);
++            float s[4] = {};
++#pragma unroll
++            for (int kg = 0; kg < HD / 64; ++kg) {
++                uint32_t raw[4];
++                ldsm4(raw, ks + (warp * 8 + (lane & 7)) * CB + swz(lane & 7, 4 * kg + (lane >> 3)));
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    uint32_t a[4];
++                    ldsm4(a, qrow_p + swz(qrow, 2 * (4 * kg + j) + lane / 16));
++                    qmm_frag::mma(s, a, pair(raw[j], sk2), pair(raw[j] >> 16, sk2));
++                }
++            }
++            // the values' scales of this lane's keys (16 ks + 2t + {0, 1, 8, 9}), from the key rows before they go
++            uint32_t sv2[2][2];
++#pragma unroll
++            for (int kk = 0; kk < 2; ++kk)
++#pragma unroll
++                for (int bh = 0; bh < 2; ++bh) {
++                    const int k0 = 16 * kk + 8 * bh + 2 * t;
++                    sv2[kk][bh] = bf2(kscale[k0].y, kscale[k0 + 1].y);
++                }
++            float tile_m[2] = {-INFINITY, -INFINITY};
++#pragma unroll
++            for (int e = 0; e < 4; ++e) {
++                const bool valid = start + t0 + warp * 8 + 2 * t + (e & 1) < n;
++                s[e] = valid ? __fmul_rn(s[e], SCALE) : -INFINITY;
++                tile_m[e >> 1] = fmaxf(tile_m[e >> 1], s[e]);
++            }
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++                tile_m[h] = fmaxf(tile_m[h], __shfl_xor_sync(0xffffffffu, tile_m[h], 1));
++                tile_m[h] = fmaxf(tile_m[h], __shfl_xor_sync(0xffffffffu, tile_m[h], 2));
++                if (t == 0) red_m[warp][g + 8 * h] = tile_m[h];
++            }
++            if (threadIdx.x < TK) {               // the next tile's ids (a register a tile ahead), and the one after
++                key_ids[threadIdx.x] = pre;
++                pre = t0 + 2 * TK < keys ? id_of(t0 + 2 * TK + threadIdx.x) : -1;
++            }
++            __syncthreads();                      // B2: keys consumed, maxima and the next ids in place
++            if (more) load_k();
++            float next_m[2], alpha[2], rows[2];
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++                const int row = g + 8 * h;
++                const float tm = fmaxf(fmaxf(red_m[0][row], red_m[1][row]), fmaxf(red_m[2][row], red_m[3][row]));
++                const bool active = tm != -INFINITY;
++                next_m[h] = active ? fmaxf(m[h], tm) : m[h];
++                alpha[h] = active ? (m[h] == -INFINITY ? 0.0f : exp_sel(__fsub_rn(m[h], next_m[h]))) : 1.0f;
++                rows[h] = 0.0f;
++            }
++#pragma unroll
++            for (int e = 0; e < 4; ++e) {
++                const int h = e >> 1;
++                const float p = s[e] == -INFINITY ? 0.0f : exp_sel(__fsub_rn(s[e], next_m[h]));
++                rows[h] = __fadd_rn(rows[h], p);
++                *reinterpret_cast<__nv_bfloat16*>(ps_at(g + 8 * h, warp * 8 + 2 * t + (e & 1))) = __float2bfloat16_rn(p);
++            }
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++                rows[h] = __fadd_rn(rows[h], __shfl_xor_sync(0xffffffffu, rows[h], 1));
++                rows[h] = __fadd_rn(rows[h], __shfl_xor_sync(0xffffffffu, rows[h], 2));
++                if (t == 0) red_l[warp][g + 8 * h] = rows[h];
++            }
++            if (more) qmm_frag::wait<1>(); else qmm_frag::wait<0>();  // this tile's values
++            __syncthreads();                      // B3: values, probabilities and sums in place
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++                const int row = g + 8 * h;
++                const float sum = __fadd_rn(__fadd_rn(__fadd_rn(red_l[0][row], red_l[1][row]), red_l[2][row]), red_l[3][row]);
++                l[h] = __fmaf_rn(l[h], alpha[h], sum);
++                m[h] = next_m[h];
++            }
++#pragma unroll
++            for (int q = 0; q < 8; ++q)
++#pragma unroll
++                for (int e = 0; e < 4; ++e) o[q][e] = __fmul_rn(o[q][e], alpha[e >> 1]);
++            // values: o[2 sg + par] is the warp's dims 16 sg + 2c + par (c its mma column), sg = 0..3
++#pragma unroll
++            for (int kk = 0; kk < TK / 16; ++kk) {
++                uint32_t a[4];
++                ldsm4(a, ps_at(lane % 16, kk * 16 + (lane / 16) * 8));
++#pragma unroll
++                for (int sp = 0; sp < 2; ++sp) {  // two 16-dim steps an ldmatrix: (keys 0-7, 8-15) x (step 2sp, 2sp + 1)
++                    uint32_t raw[4];
++                    const int vk = 16 * kk + 8 * ((lane >> 3) & 1) + (lane & 7);
++                    ldsm4t(raw, vs + vk * CB + swz(vk, warp * 4 + 2 * sp + (lane >> 4)));
++#pragma unroll
++                    for (int u = 0; u < 2; ++u) {
++                        const uint32_t x = raw[2 * u], y = raw[2 * u + 1];  // keys 2t, 2t+1 | 2t+8, 2t+9 at dims 2g, 2g+1
++                        const uint32_t ev = prmt(x, y, 0x6420u), od = prmt(x, y, 0x7531u);
++                        const int sg = 2 * sp + u;
++                        qmm_frag::mma(o[2 * sg], a, pair(ev, sv2[kk][0]), pair(ev >> 16, sv2[kk][1]));
++                        qmm_frag::mma(o[2 * sg + 1], a, pair(od, sv2[kk][0]), pair(od >> 16, sv2[kk][1]));
++                    }
++                }
++            }
++            __syncthreads();                      // B4: values and probabilities consumed
++            if (more) load_v();
++        }
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {             // fn_attn_merge's step for this chunk, element by element
++            const bool active = l[h] > 0.0f;
++            const float next = active ? fmaxf(mm[h], m[h]) : mm[h];
++            const float a = active ? (mm[h] == -INFINITY ? 0.0f : exp_sel(__fsub_rn(mm[h], next))) : 1.0f;
++            const float bb = active ? exp_sel(__fsub_rn(m[h], next)) : 0.0f;
++#pragma unroll
++            for (int q = 0; q < 8; ++q)
++#pragma unroll
++                for (int e = 0; e < 2; ++e) oo[q][2 * h + e] = __fmaf_rn(o[q][2 * h + e], bb, __fmul_rn(oo[q][2 * h + e], a));
++            ll[h] = __fmaf_rn(l[h], bb, __fmul_rn(ll[h], a));
++            mm[h] = next;
++        }
++    }
++#pragma unroll
++    for (int h = 0; h < 2; ++h) {                 // o / l, rounded once: dims 64 warp + 16 sg + 4t + {0, 1, 2, 3}
++        const int i = g + 8 * h;
++        if (i >= G) continue;
++        const long long row = (static_cast<long long>(r) * H + hk * G + i) * HD;
++#pragma unroll
++        for (int sg = 0; sg < 4; ++sg) {
++            const float* ev = oo[2 * sg] + 2 * h;
++            const float* od = oo[2 * sg + 1] + 2 * h;
++            const __nv_bfloat162 w0 = __floats2bfloat162_rn(__fdiv_rn(ev[0], ll[h]), __fdiv_rn(od[0], ll[h]));
++            const __nv_bfloat162 w1 = __floats2bfloat162_rn(__fdiv_rn(ev[1], ll[h]), __fdiv_rn(od[1], ll[h]));
++            uint2 v;
++            v.x = *reinterpret_cast<const uint32_t*>(&w0);
++            v.y = *reinterpret_cast<const uint32_t*>(&w1);
++            *reinterpret_cast<uint2*>(OUT + row + warp * 64 + 16 * sg + 4 * t) = v;
++        }
++    }
++}
++
++}  // namespace fn_attn_raw
++
++// fn_attn_fused_kv8 with raw staged codes (128 threads, fn_attn_raw::smem_bytes(G) dynamic): the same arguments and bits.
++extern "C" __global__ void __launch_bounds__(128, 4) fn_attn_fused_kv8_raw(const __nv_bfloat16* __restrict__ Q, const unsigned char* __restrict__ KC,
++                                                                        const unsigned char* __restrict__ VC, const int* __restrict__ POS0,
++                                                                        float* __restrict__ OUT, const int* __restrict__ IDS, const int* __restrict__ NKR,
++                                                                        const int* __restrict__ SPR, int H, int HK, int G, int CH,
++                                                                        float SCALE, int IDW, int QSA) {
++    fn_attn_raw::fused_kv8(Q, KC, VC, POS0, reinterpret_cast<__nv_bfloat16*>(OUT), IDS, NKR, SPR, H, HK, G, CH, SCALE, IDW, QSA);
++}
+diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
+index 7d834aa9..4331abbe 100644
+--- a/zig/src/families/flashnext/cuda_glue.zig
++++ b/zig/src/families/flashnext/cuda_glue.zig
+@@ -16,6 +16,11 @@ fn chunkSmem(buffers: u32) u32 {
+ fn oneSmem() u32 {
+     return (tile_heads + 32) * (tile_head_dim + 8) * 2 + tile_heads * (32 + 8) * 2;
+ }
++/// fn_attn_fused_kv8_raw's staged rows (flashnext_attn_raw.cuh smem_bytes): `group` query rows of bf16, a tile's key and value
++/// codes, the keys' two scales, bf16 p; unpadded (swizzled), so four blocks fit a multiprocessor.
++fn rawSmem(group: u32) u32 {
++    return group * tile_head_dim * 2 + 32 * tile_head_dim * 2 + 32 * 8 + tile_heads * 32 * 2;
++}
+ /// Rows up to which attention reads the next tile ahead (fewer blocks, so latency, not occupancy, sets the time).
+ pub const ahead_rows = 16;
+ 
+@@ -89,6 +94,7 @@ const Fns = struct {
+     fused_kv8: cuda.Function,
+     prep_lanes_kv8: cuda.Function,
+     chunks_lanes_kv8: cuda.Function,
++    fused_kv8_raw: cuda.Function,
+ };
+ 
+ /// The captured entry points our glue replaces, by Triton name (TF_FLASHNEXT_OWNED lists them).
+@@ -115,6 +121,9 @@ fn mixedFromEnv() u32 {
+ pub const Glue = struct {
+     /// Entries ours run even with a captured set loaded (TF_FLASHNEXT_OWNED, read once at load).
+     mixed: u32 = 0,
++    /// Prompt attention over fp8 caches stages the codes raw (fn_attn_fused_kv8_raw, the same bits);
++    /// TF_FLASHNEXT_ATTN_RAW=0 keeps fn_attn_fused_kv8 (an A/B switch, read once at load).
++    raw_kv8: bool = true,
+     hc: cuda.Module,
+     attn: cuda.Module,
+     emb: cuda.embed_rows.EmbedRows,
+@@ -126,6 +135,7 @@ pub const Glue = struct {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+         var g: Glue = undefined;
+         g.mixed = mixedFromEnv();
++        g.raw_kv8 = if (std.c.getenv("TF_FLASHNEXT_ATTN_RAW")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+         g.hc = try cuda.Module.load(d, cuda.kernels.flashnext_hc);
+         errdefer g.hc.unload();
+         g.attn = try cuda.Module.load(d, cuda.kernels.flashnext_attn);
+@@ -190,6 +200,7 @@ pub const Glue = struct {
+             .fused_kv8 = try g.attn.function("fn_attn_fused_kv8"),
+             .prep_lanes_kv8 = try g.attn.function("fn_attn_prep_lanes_kv8"),
+             .chunks_lanes_kv8 = try g.attn.function("fn_attn_chunks_lanes_kv8"),
++            .fused_kv8_raw = try g.attn.function("fn_attn_fused_kv8_raw"),
+         };
+         try g.f.chunks.allowDynamicShared(chunkSmem(1));
+         try g.f.chunks_ahead.allowDynamicShared(chunkSmem(2));
+@@ -202,6 +213,7 @@ pub const Glue = struct {
+         try g.f.chunks_kv8.allowDynamicShared(oneSmem());
+         try g.f.fused_kv8.allowDynamicShared(oneSmem());
+         try g.f.chunks_lanes_kv8.allowDynamicShared(oneSmem());
++        try g.f.fused_kv8_raw.allowDynamicShared(rawSmem(tile_heads));
+         return g;
+     }
+ 
+@@ -337,6 +349,7 @@ pub const Glue = struct {
+         ints(&a, &.{ h.q, kv, group, 512 });
+         a.add(@as(f32, 0.0625));
+         ints(&a, &.{ wt.index_idw, 1 });
++        if (g.raw_kv8) return go(g.f.fused_kv8_raw, s, .{ rows, kv, 1 }, 128, rawSmem(@intCast(group)), &a);
+         try go(g.f.fused_kv8, s, .{ rows, kv, 1 }, 128, oneSmem(), &a);
+     }
+ 

@@ -1,5 +1,5 @@
 diff --git a/zig/kernels/cuda/nvfp4_experts_tile.cu b/zig/kernels/cuda/nvfp4_experts_tile.cu
-index 52b9913..13bb571 100644
+index 121d3e8b..bfb548ce 100644
 --- a/zig/kernels/cuda/nvfp4_experts_tile.cu
 +++ b/zig/kernels/cuda/nvfp4_experts_tile.cu
 @@ -17,6 +17,16 @@ using tf_common::fp4pair;
@@ -131,7 +131,7 @@ index 52b9913..13bb571 100644
          r0 += 16;
        }
      }
-@@ -193,14 +248,16 @@ __device__ __forceinline__ void tile_body(const __nv_bfloat16* __restrict__ X, i
+@@ -193,19 +248,22 @@ __device__ __forceinline__ void tile_body(const __nv_bfloat16* __restrict__ X, i
  
  }
  
@@ -151,31 +151,48 @@ index 52b9913..13bb571 100644
 -TF_TILE4(tf_nvfp4_tile_down_f32, 1, 0, 2, 3)
 +TF_TILE4(tf_nvfp4_tile_swiglu, 2, 2, 4, 4, true)
 +TF_TILE4(tf_nvfp4_tile_down_f32, 1, 0, 2, 3, true)
+ // The same down tile storing bf16 rows (EPI 3: epilogue()'s plain bf16 store), TF_FLASHNEXT_MOE_B16.
+-TF_TILE4(tf_nvfp4_tile_down_b16, 1, 3, 2, 3)
++TF_TILE4(tf_nvfp4_tile_down_b16, 1, 3, 2, 3, true)
 +TF_TILE4(tf_nvfp4_tile_fast_swiglu, 2, 2, 4, 4, false)
 +TF_TILE4(tf_nvfp4_tile_fast_down_f32, 1, 0, 4, 4, false)
++TF_TILE4(tf_nvfp4_tile_fast_down_b16, 1, 3, 4, 4, false)
+ 
+ // ---- Wave 3 ----
+ // TF_FLASHNEXT_PROMPT_FP4_TC (sm_121a): rows quantized to NVFP4 (tf_nvfp4_quant_rows) times the same packed weights
 diff --git a/zig/src/cuda/experts_tile.zig b/zig/src/cuda/experts_tile.zig
-index 8191357..d160920 100644
+index 52f13faa..0d021a32 100644
 --- a/zig/src/cuda/experts_tile.zig
 +++ b/zig/src/cuda/experts_tile.zig
-@@ -19,20 +19,28 @@ pub const Tile = struct {
+@@ -46,6 +46,8 @@ pub const Tile = struct {
      mod: Module,
      fns: [2]Function,
      resident: [2]usize,
 +    fast_fns: [2]Function = undefined,
 +    fast_resident: [2]usize = .{ 0, 0 },
      selection: Mode,
+     fp4: Fp4 = .off,
+     /// swiglu, down_f32, quant_rows
+@@ -54,23 +56,33 @@ pub const Tile = struct {
+     /// The down tile storing bf16 rows (TF_FLASHNEXT_MOE_B16) and its resident blocks; loaded with the tile.
+     down_b16: Function = undefined,
+     down_b16_resident: usize = 0,
++    fast_down_b16: Function = undefined,
++    fast_down_b16_resident: usize = 0,
+     pub const fp4_symbols = [3][:0]const u8{ "tf_nvfp4_fp4_swiglu", "tf_nvfp4_fp4_down_f32", "tf_nvfp4_quant_rows" };
+     pub const fp4_shared = [2]u32{ 3 * (2048 + 256 + 4 * 2 * 2 * 576), 4 * (2048 + 256 + 4 * 2 * 576) };
      pub const symbols = [2][:0]const u8{ "tf_nvfp4_tile_swiglu", "tf_nvfp4_tile_down_f32" };
 +    pub const fast_symbols = [2][:0]const u8{ "tf_nvfp4_tile_fast_swiglu", "tf_nvfp4_tile_fast_down_f32" };
      pub const shared = [2]u32{ 4 * (4096 + 4 * 2 * 576), 3 * (4096 + 4 * 576) };
 +    pub const fast_shared = [2]u32{ 4 * (4096 + 4 * 2 * 576), 4 * (4096 + 4 * 576) };
-     pub fn load(d: *const Driver, sms: usize, selection: Mode) !Tile {
-         if (selection == .off) return error.PromptExpertTileDisabled;
+     pub fn load(d: *const Driver, sms: usize, selection: Mode, fp4: Fp4) !Tile {
+         if (selection == .off and fp4 == .off) return error.PromptExpertTileDisabled;
          const kernels = @import("kernels.zig");
          if (!kernels.available) return error.BuiltWithoutKernels;
          var m = try Module.load(d, kernels.nvfp4_experts_tile);
          errdefer m.unload();
--        var tile: Tile = .{ .mod = m, .fns = undefined, .resident = undefined, .selection = selection };
-+        var tile: Tile = .{ .mod = m, .fns = undefined, .resident = undefined, .fast_fns = undefined, .fast_resident = undefined, .selection = selection };
+-        var tile: Tile = .{ .mod = m, .fns = undefined, .resident = undefined, .selection = selection, .fp4 = fp4 };
++        var tile: Tile = .{ .mod = m, .fns = undefined, .resident = undefined, .fast_fns = undefined, .fast_resident = undefined, .selection = selection, .fp4 = fp4 };
          for (symbols, shared, &tile.fns, &tile.resident) |name, bytes, *f, *resident| {
              f.* = try m.function(name);
              resident.* = @max(1, try f.occupancy(128, bytes)) * sms;
@@ -184,19 +201,24 @@ index 8191357..d160920 100644
 +            f.* = try m.function(name);
 +            resident.* = @max(1, try f.occupancy(128, bytes)) * sms;
 +        }
-         return tile;
+         tile.down_b16 = try m.function("tf_nvfp4_tile_down_b16");
+         tile.down_b16_resident = @max(1, try tile.down_b16.occupancy(128, shared[1])) * sms;
++        tile.fast_down_b16 = try m.function("tf_nvfp4_tile_fast_down_b16");
++        tile.fast_down_b16_resident = @max(1, try tile.fast_down_b16.occupancy(128, fast_shared[1])) * sms;
+         if (fp4 != .off) {
+             for (fp4_symbols, &tile.fp4_fns) |name, *f| f.* = try m.function(name);
+             for (fp4_shared, tile.fp4_fns[0..2], &tile.fp4_resident) |bytes, f, *resident| resident.* = @max(1, try f.occupancy(256, bytes)) * sms;
+@@ -88,6 +100,9 @@ pub const Tile = struct {
+         return t.fp4 != .off and (epi == .up or (epi == .down_f32 and t.fp4 == .both));
      }
-     pub fn unload(t: *Tile) void {
-@@ -42,13 +50,17 @@ pub const Tile = struct {
-         return t.selection != .off and (epi == .up or (epi == .down_f32 and t.selection == .both));
-     }
-     pub fn run(t: *const Tile, s: Stream, epi: experts.Epi, in: experts.Rows, l: experts.Layer, p: grouped.Plan, out: u64, items: usize, skip: i32) !void {
-+        return t.runFor(false, s, epi, in, l, p, out, items, skip);
+     pub fn run(t: *const Tile, s: Stream, epi: experts.Epi, in: experts.Rows, l: experts.Layer, p: grouped.Plan, out: u64, items: usize, skip: i32, q: Rows4) !void {
++        return t.runFor(false, s, epi, in, l, p, out, items, skip, q);
 +    }
-+    pub fn runFor(t: *const Tile, fast: bool, s: Stream, epi: experts.Epi, in: experts.Rows, l: experts.Layer, p: grouped.Plan, out: u64, items: usize, skip: i32) !void {
++    pub fn runFor(t: *const Tile, fast: bool, s: Stream, epi: experts.Epi, in: experts.Rows, l: experts.Layer, p: grouped.Plan, out: u64, items: usize, skip: i32, q: Rows4) !void {
+         if (t.fp4Takes(epi) and q.codes != 0 and !(epi == .up and l.relu2)) return t.runFp4(s, epi, in, l, p, out, items, skip, q);
          if (!t.takes(epi) or (epi == .up and l.relu2)) return error.EpilogueNotBuilt;
          const gate = epi == .up;
-         const index: usize = if (gate) 0 else 1;
+@@ -95,7 +110,8 @@ pub const Tile = struct {
          const n = if (gate) l.width else l.dims;
          const k = if (gate) l.dims else l.width;
          if (n == 0 or k == 0 or n % 32 != 0 or k % 32 != 0 or in.stride < k) return error.BadExpertShape;
@@ -206,7 +228,7 @@ index 8191357..d160920 100644
          if (grid == 0) return;
          var a: launch.Args = .{};
          a.add(in.x);
-@@ -62,7 +74,9 @@ pub const Tile = struct {
+@@ -109,7 +125,9 @@ pub const Tile = struct {
          a.add(@as(i32, @intCast(n)));
          a.add(if (gate) l.limit else @as(f32, 0));
          a.add(skip);
@@ -215,38 +237,57 @@ index 8191357..d160920 100644
 +        const smem = if (fast) fast_shared[index] else shared[index];
 +        try launch.launch(f, .{ .grid = .{ .x = @intCast(grid) }, .block = .{ .x = 128 }, .shared = smem }, s, &a);
      }
- };
- test {
+     /// Whether runDownB16 serves the down epilogue: the W4A16 tile takes it (TF_FLASHNEXT_PROMPT_EXPERT_TILE=2) and the FP4 tile does not.
+     pub fn takesDownB16(t: *const Tile) bool {
+@@ -117,11 +135,15 @@ pub const Tile = struct {
+     }
+     /// run(.down_f32) with the output rows in bf16 (each rounded once from the fp32 sums), the same plan, weights and sums.
+     pub fn runDownB16(t: *const Tile, s: Stream, in: experts.Rows, l: experts.Layer, p: grouped.Plan, out: u64, items: usize, skip: i32) !void {
++        return t.runDownB16For(false, s, in, l, p, out, items, skip);
++    }
++    pub fn runDownB16For(t: *const Tile, fast: bool, s: Stream, in: experts.Rows, l: experts.Layer, p: grouped.Plan, out: u64, items: usize, skip: i32) !void {
+         if (!t.takesDownB16()) return error.EpilogueNotBuilt;
+         const n = l.dims;
+         const k = l.width;
+         if (n == 0 or k == 0 or n % 32 != 0 or k % 32 != 0 or in.stride < k) return error.BadExpertShape;
+-        const grid = @min(items * ((n / 32 + 3) / 4), t.down_b16_resident);
++        const res = if (fast) t.fast_down_b16_resident else t.down_b16_resident;
++        const grid = @min(items * ((n / 32 + 3) / 4), res);
+         if (grid == 0) return;
+         var a: launch.Args = .{};
+         a.add(in.x);
+@@ -135,7 +157,9 @@ pub const Tile = struct {
+         a.add(@as(i32, @intCast(n)));
+         a.add(@as(f32, 0));
+         a.add(skip);
+-        try launch.launch(t.down_b16, .{ .grid = .{ .x = @intCast(grid) }, .block = .{ .x = 128 }, .shared = shared[1] }, s, &a);
++        const f = if (fast) t.fast_down_b16 else t.down_b16;
++        const smem = if (fast) fast_shared[1] else shared[1];
++        try launch.launch(f, .{ .grid = .{ .x = @intCast(grid) }, .block = .{ .x = 128 }, .shared = smem }, s, &a);
+     }
+     /// The rows (q.rows of in.x) to NVFP4 in q, then the FP4 tile on them: same plan, weights and outputs as run.
+     fn runFp4(t: *const Tile, s: Stream, epi: experts.Epi, in: experts.Rows, l: experts.Layer, p: grouped.Plan, out: u64, items: usize, skip: i32, q: Rows4) !void {
 diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
-index 0a096ab..6baf0d6 100644
+index ebb96a31..add6f242 100644
 --- a/zig/src/families/flashnext/cuda_batch_kernels.zig
 +++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
-@@ -44,6 +44,7 @@ pub const Forms = struct {
-     fact_rows: usize = 64, // TF_FLASHNEXT_FACT_ROWS (maxInt: never)
+@@ -46,6 +46,7 @@ pub const Forms = struct {
      readout_fused: bool = true, // TF_FLASHNEXT_READOUT_FUSED
      mx_min_n: usize = 1024, // TF_FLASHNEXT_PROMPT_MX128 (0: the exact kernels in prompt passes too)
-+    expert_fast: bool = false, // TF_FLASHNEXT_PROMPT_EXPERT_FAST (1: bf16 scale-folded NVFP4 prompt experts)
+     shared_mx: bool = false, // TF_FLASHNEXT_PROMPT_SHARED_MX: the shared expert's prompt rows on that tile too
++    expert_fast: bool = false, // TF_FLASHNEXT_PROMPT_EXPERT_FAST: bf16 scale-folded NVFP4 prompt experts
+     gdn_wy: bool = false, // TF_FLASHNEXT_GDN_WY: prompt passes' DeltaNet chunkwise on tensor cores (not the same bits)
+     moe_b16: bool = false, // TF_FLASHNEXT_MOE_B16: prompt passes' MoE slots in bf16 (not the same bits)
  
-     pub fn resolve() Forms {
-         return .{
-@@ -55,6 +56,7 @@ pub const Forms = struct {
-             .fact_rows = @import("cuda_nvfp4_tile.zig").factRows(),
+@@ -61,6 +62,7 @@ pub const Forms = struct {
              .readout_fused = @import("readout_fused.zig").on(),
              .mx_min_n = @import("cuda_prompt_knobs.zig").mx128MinN(),
+             .shared_mx = @import("cuda_prompt_knobs.zig").sharedMx(),
 +            .expert_fast = @import("cuda_prompt_knobs.zig").expertFast(),
+             .gdn_wy = @import("cuda_prompt_knobs.zig").gdnWy(),
+             .moe_b16 = @import("cuda_prompt_knobs.zig").moeB16(),
          };
-     }
- };
-@@ -81,6 +83,8 @@ pub const Kernels = struct {
-     tiles: tk.TileKernels,
-     /// qmmf's lane, BF16 projections from qmmf.prompt_rows rows on its 128-row tile (TF_FLASHNEXT_PROMPT_BF16=0: off).
-     native_lane: cuda.qmmf.Lane,
-+    /// Same-input decode projections in one qmmf launch (shared_expert gate + up).
-+    native_group: cuda.qmmf_group.Group,
-     nvfp4: cuda.experts.Nvfp4Experts,
-     /// Block-FP8 routed experts (the MTP head of NVIDIA's NVFP4 checkpoint; cuda_moe_native.zig).
-     fp8: cuda.experts.Fp8Experts,
-@@ -131,8 +135,12 @@ pub const Kernels = struct {
+@@ -144,8 +146,11 @@ pub const Kernels = struct {
          errdefer k.tiles.unload();
          k.router = try cuda.grouped.Router.resolve(k.experts);
          k.moe = try cuda.experts.RowsExperts.resolve(k.rows);
@@ -256,27 +297,35 @@ index 0a096ab..6baf0d6 100644
          errdefer k.native_lane.unload();
 +        const pdl = try @import("sys").environment.read(bool, "TF_FLASHNEXT_PDL", false);
 +        k.native_lane.pdl = pdl and cap_major >= 9;
-+        k.native_group = try cuda.qmmf_group.Group.load(&k.native_lane);
+         k.native_group = try cuda.qmmf_group.Group.load(&k.native_lane);
          const bf16 = try @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_BF16", true);
          if (bf16) try k.native_lane.loadPrompt(d); // the shapes qmmf-prompt-bench times
-         try k.native_lane.loadPromptMx(k.forms.mx_min_n); // prompt passes only (nativeMatmulFor)
 diff --git a/zig/src/families/flashnext/cuda_disk.zig b/zig/src/families/flashnext/cuda_disk.zig
-index a25c959..9be7df2 100644
+index 3fd05582..c3c684c1 100644
 --- a/zig/src/families/flashnext/cuda_disk.zig
 +++ b/zig/src/families/flashnext/cuda_disk.zig
-@@ -126,6 +126,7 @@ pub fn policyOf(c: anytype) [13]u64 {
-     if (k.expert_tile) |x| grids.update(std.mem.asBytes(&x.resident));
+@@ -128,6 +128,7 @@ pub fn policyOf(c: anytype) [13]u64 {
      grids.update(std.mem.asBytes(&k.native_lane.prompt_sms)); // a BF16 prompt tile runs over half these SMs' worth
      grids.update(std.mem.asBytes(&f.mx_min_n)); // TF_FLASHNEXT_PROMPT_MX128: the MXFP8 projections on the relaxed prompt tile
-+    grids.update(std.mem.asBytes(&f.expert_fast)); // TF_FLASHNEXT_PROMPT_EXPERT_FAST: bf16 scale-folded NVFP4 prompt experts
-     return .{
-         // TF_FLASHNEXT_CHUNK_SOLO and _CHUNK as resolved: a pass's rows alone, and beside a decoding stream
-         e.chunk,
+     if (f.shared_mx) grids.update("shared_mx"); // TF_FLASHNEXT_PROMPT_SHARED_MX; off leaves the key as it was
++    if (f.expert_fast) grids.update("expert_fast"); // TF_FLASHNEXT_PROMPT_EXPERT_FAST; off leaves the key as it was
+     if (f.moe_b16) grids.update("moe_b16"); // TF_FLASHNEXT_MOE_B16; off leaves the key as it was
+     if (f.gdn_wy) grids.update("gdn_wy"); // TF_FLASHNEXT_GDN_WY; off leaves the key as it was
+     if (@import("cuda_prompt_knobs.zig").qsaTc()) grids.update("qsa_tc"); // TF_FLASHNEXT_QSA_TC; off leaves the key as it was
 diff --git a/zig/src/families/flashnext/cuda_moe_native.zig b/zig/src/families/flashnext/cuda_moe_native.zig
-index 50d5497..be2d75b 100644
+index 1feb1ba5..2b68cbce 100644
 --- a/zig/src/families/flashnext/cuda_moe_native.zig
 +++ b/zig/src/families/flashnext/cuda_moe_native.zig
-@@ -34,11 +34,11 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
+@@ -15,7 +15,7 @@ const experts_n = wt.experts_n;
+ /// the knob's floor, and the shared expert's MXFP8 down into its slot's stride.
+ pub fn slotsB16(self: anytype, native: *const mixed.Owned, n: usize) bool {
+     if (n < @import("cuda_prompt_knobs.zig").moe_b16_min_rows or native.world != 1 or native.split_shared or native.experts.format != .nvfp4) return false;
+-    if (!nvfp4_tile.downB16(self.k, nvfp4_tile.size(self.k, n))) return false;
++    if (!nvfp4_tile.downB16(self.k, nvfp4_tile.sizeFor(self.k, n, self.hooks.prompt))) return false;
+     const w = native.shared[2].native orelse return false;
+     return w.mode == .mxfp8 and w.n == dims and cuda.qmmf_shared.eligible(self.k.native_lane, n, w, native.shared_width, self.s.slots * dims);
+ }
+@@ -43,14 +43,14 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
      const side = try shared.fork(self, native, n);
      switch (owned.format) {
          .nvfp4 => {
@@ -284,18 +333,22 @@ index 50d5497..be2d75b 100644
 +            const pt = nvfp4_tile.sizeFor(self.k, n, self.hooks.prompt);
              try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
              const items = cuda.grouped.maxItems(pairs, e, pt);
--            try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
--            try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
-+            try nvfp4_tile.runFor(self.k, pt, self.hooks.prompt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
-+            try nvfp4_tile.runFor(self.k, pt, self.hooks.prompt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
+             const q4: cuda.experts_tile.Rows4 = .{ .codes = s.fp4_codes, .scales = s.fp4_scales, .rowfac = s.fp4_rowfac };
+-            try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip, q4.withRows(n));
++            try nvfp4_tile.runFor(self.k, pt, self.hooks.prompt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip, q4.withRows(n));
+             if (self.slots_b16) {
+-                try nvfp4_tile.runDownB16(self.k, self.stream, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
+-            } else try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip, q4.withRows(pairs));
++                try nvfp4_tile.runDownB16For(self.k, self.hooks.prompt, self.stream, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
++            } else try nvfp4_tile.runFor(self.k, pt, self.hooks.prompt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip, q4.withRows(pairs));
          },
          .fp8g => try fp8(self.k, self.stream, s.picks, s.mixed, owned.view(), plan, pairs, n, s.y, s.moe_act, s.slots),
          else => return error.UnsupportedQuantization,
 diff --git a/zig/src/families/flashnext/cuda_nvfp4_tile.zig b/zig/src/families/flashnext/cuda_nvfp4_tile.zig
-index 3c513a8..a3026a6 100644
+index 58116fbc..afb89270 100644
 --- a/zig/src/families/flashnext/cuda_nvfp4_tile.zig
 +++ b/zig/src/families/flashnext/cuda_nvfp4_tile.zig
-@@ -14,9 +14,26 @@ pub fn size(k: anytype, n: usize) usize {
+@@ -14,13 +14,30 @@ pub fn size(k: anytype, n: usize) usize {
      return if (n >= k.forms.fact_rows) cuda.experts.promptTile(.nvfp4) else 16;
  }
  
@@ -312,18 +365,34 @@ index 3c513a8..a3026a6 100644
 +}
 +
  /// Prompt tiles may select the K32 pipeline; decode calls take the decode form in equal waves; same bits.
- pub fn run(k: anytype, pt: usize, s: cuda.Stream, epi: cuda.experts.Epi, in: cuda.experts.Rows, l: cuda.experts.Layer, p: cuda.grouped.Plan, out: u64, items: usize, skip: i32) !void {
--    if (pt != 16) if (k.expert_tile) |*tile| if (tile.takes(epi)) return tile.run(s, epi, in, l, p, out, items, skip);
-+    return runFor(k, pt, false, s, epi, in, l, p, out, items, skip);
+ /// `q`: the pass's NVFP4 rows scratch, which TF_FLASHNEXT_PROMPT_FP4_TC's tiles take (none: the W4A16 tiles).
+ /// The FP4 tiles take an epilogue at every pass size (decode and verify too): a row's W4A4 sums then do not depend on
+ /// the pass it lands in (chunking, cached prefixes, drafts), as the W4A16 forms' do not.
+ pub fn run(k: anytype, pt: usize, s: cuda.Stream, epi: cuda.experts.Epi, in: cuda.experts.Rows, l: cuda.experts.Layer, p: cuda.grouped.Plan, out: u64, items: usize, skip: i32, q: cuda.experts_tile.Rows4) !void {
++    return runFor(k, pt, false, s, epi, in, l, p, out, items, skip, q);
 +}
 +
 +/// Prompt passes (`prompt`) with TF_FLASHNEXT_PROMPT_EXPERT_FAST=1 take the relaxed BF16 scale-folded K32 tiles.
-+pub fn runFor(k: anytype, pt: usize, prompt: bool, s: cuda.Stream, epi: cuda.experts.Epi, in: cuda.experts.Rows, l: cuda.experts.Layer, p: cuda.grouped.Plan, out: u64, items: usize, skip: i32) !void {
-+    if (pt != 16) if (k.expert_tile) |*tile| if (tile.takes(epi)) return tile.runFor(prompt and isExpertFast(k), s, epi, in, l, p, out, items, skip);
++pub fn runFor(k: anytype, pt: usize, prompt: bool, s: cuda.Stream, epi: cuda.experts.Epi, in: cuda.experts.Rows, l: cuda.experts.Layer, p: cuda.grouped.Plan, out: u64, items: usize, skip: i32, q: cuda.experts_tile.Rows4) !void {
+     if (k.expert_tile) |*tile| if (tile.fp4Takes(epi) and q.codes != 0) return tile.run(s, epi, in, l, p, out, items, skip, q);
+-    if (pt != 16) if (k.expert_tile) |*tile| if (tile.takes(epi)) return tile.run(s, epi, in, l, p, out, items, skip, .{});
++    if (pt != 16) if (k.expert_tile) |*tile| if (tile.takes(epi)) return tile.runFor(prompt and isExpertFast(k), s, epi, in, l, p, out, items, skip, .{});
      const launch = if (pt == 16) &cuda.experts_waves.run else &cuda.experts.Nvfp4Experts.runFact;
      return launch(&k.nvfp4, s, epi, in, l, p, out, items, skip);
  }
-@@ -24,3 +41,17 @@ pub fn run(k: anytype, pt: usize, s: cuda.Stream, epi: cuda.experts.Epi, in: cud
+@@ -34,10 +51,28 @@ pub fn downB16(k: anytype, pt: usize) bool {
+ 
+ /// run(.down_f32) storing bf16 rows; only where downB16.
+ pub fn runDownB16(k: anytype, s: cuda.Stream, in: cuda.experts.Rows, l: cuda.experts.Layer, p: cuda.grouped.Plan, out: u64, items: usize, skip: i32) !void {
++    return runDownB16For(k, false, s, in, l, p, out, items, skip);
++}
++
++pub fn runDownB16For(k: anytype, prompt: bool, s: cuda.Stream, in: cuda.experts.Rows, l: cuda.experts.Layer, p: cuda.grouped.Plan, out: u64, items: usize, skip: i32) !void {
+     const tile = if (k.expert_tile) |*t| t else return error.EpilogueNotBuilt;
+-    return tile.runDownB16(s, in, l, p, out, items, skip);
++    return tile.runDownB16For(prompt and isExpertFast(k), s, in, l, p, out, items, skip);
+ }
+ 
  test {
      _ = @import("cuda_nvfp4_tile_test.zig");
  }
@@ -342,37 +411,49 @@ index 3c513a8..a3026a6 100644
 +    try std.testing.expectEqual(@as(usize, 16), sizeFor(&off, 1, true));
 +}
 diff --git a/zig/src/families/flashnext/cuda_prompt_knobs.zig b/zig/src/families/flashnext/cuda_prompt_knobs.zig
-index 672d80b..9239ba4 100644
+index afec2ede..77ddf15d 100644
 --- a/zig/src/families/flashnext/cuda_prompt_knobs.zig
 +++ b/zig/src/families/flashnext/cuda_prompt_knobs.zig
-@@ -8,6 +8,12 @@ pub fn mx128MinN() usize {
-     return std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1024;
+@@ -40,6 +40,12 @@ pub fn moeB16() bool {
+     return std.mem.eql(u8, std.mem.span(v), "1");
  }
  
-+/// TF_FLASHNEXT_PROMPT_EXPERT_FAST=1: prompt passes' NVFP4 routed experts fold e4m3 scales into bf16 weights
-+/// (one fp32 mma chain over K, 64-row down tiles); 0 keeps the exact factored K32 tiles.
++/// TF_FLASHNEXT_PROMPT_EXPERT_FAST=1: prompt passes run NVFP4 routed experts on BF16 scale-folded K32 tiles
++/// (one fp32 mma chain over K; decode and verify keep the exact factored kernels). Off by default.
 +pub fn expertFast() bool {
 +    return @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_EXPERT_FAST", false) catch false;
 +}
 +
- test "unset, the MXFP8 projections of 1,024 columns or more take the prompt tile" {
-     if (std.c.getenv("TF_FLASHNEXT_PROMPT_MX128") == null) try std.testing.expectEqual(@as(usize, 1024), mx128MinN());
- }
+ /// The fewest rows of a pass that take bf16 slots (decode, verify and short passes keep fp32).
+ pub const moe_b16_min_rows: usize = 256;
+ 
 diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
-index f44a4c7..6e361c4 100644
+index f44a4c7e..d39436a6 100644
 --- a/zig/src/platform/environment.zig
 +++ b/zig/src/platform/environment.zig
-@@ -324,6 +324,8 @@ const stock_rules = [_]Rule{
+@@ -324,6 +324,20 @@ const stock_rules = [_]Rule{
      .{ .name = "TF_FLASHNEXT_SHARD_HEAD", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
      .{ .name = "TF_FLASHNEXT_FUSED_SPLIT", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
      .{ .name = "TF_FLASHNEXT_ATTN_LANES", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
++    .{ .name = "TF_FLASHNEXT_HC_UPMIX", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
++    .{ .name = "TF_FLASHNEXT_PROMPT_SHARED_MX", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
++    .{ .name = "TF_FLASHNEXT_HEAD_TWOSTAGE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
++    .{ .name = "TF_FLASHNEXT_HEAD2_TOPK", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
++    .{ .name = "TF_FLASHNEXT_HEAD2_STATS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
++    .{ .name = "TF_FLASHNEXT_HEAD2_CHECK", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
++    .{ .name = "TF_FLASHNEXT_ATTN_RAW", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
++    .{ .name = "TF_FLASHNEXT_QSA_TC", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
++    .{ .name = "TF_FLASHNEXT_GDN_WY", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
++    .{ .name = "TF_FLASHNEXT_WARM_ASYNC", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
++    .{ .name = "TF_FLASHNEXT_MOE_B16", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
 +    .{ .name = "TF_FLASHNEXT_PDL", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
 +    .{ .name = "TF_FLASHNEXT_PROMPT_EXPERT_FAST", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
++    .{ .name = "TF_FLASHNEXT_PROMPT_FP4_TC", .scope = .flashnext, .kind = .word, .words = &.{ "0", "1", "2" }, .forms = "0 (off), 1 (up projection), or 2 (up and down projections; default 0)" },
      .{ .name = "TF_FLASHNEXT_WARM_AHEAD", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
      .{ .name = "TF_FLASHNEXT_TABLE_WARM", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
      .{ .name = "TF_FLASHNEXT_GATHER_EARLY", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1: one pooled n-gram gather a shared pass; default 0)" },
 diff --git a/zig/src/platform/environment_flashnext_test.zig b/zig/src/platform/environment_flashnext_test.zig
-index 49bcea7..8959d51 100644
+index 49bcea74..c72023f4 100644
 --- a/zig/src/platform/environment_flashnext_test.zig
 +++ b/zig/src/platform/environment_flashnext_test.zig
 @@ -33,13 +33,13 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
@@ -380,14 +461,14 @@ index 49bcea7..8959d51 100644
  }
  
 -test "Flash Next strict env: the table holds all 46 settings: 30 switches, 10 integers, 1 real, 5 structured" {
-+test "Flash Next strict env: the table holds all 48 settings: 32 switches, 10 integers, 1 real, 5 structured" {
++test "Flash Next strict env: the table holds all 60 settings: 43 switches, 10 integers, 1 real, 6 structured" {
      var counts: [4]usize = @splat(0);
      for (e.rules) |r| if (r.scope == .flashnext) {
          try t.expect(std.mem.startsWith(u8, r.name, "TF_FLASHNEXT_") or std.mem.eql(u8, r.name, "TENSORFOLD_CHECKPOINT_SHA256"));
          counts[@backingInt(group(r))] += 1;
      };
 -    try t.expectEqual([4]usize{ 30, 10, 1, 5 }, counts);
-+    try t.expectEqual([4]usize{ 32, 10, 1, 5 }, counts);
++    try t.expectEqual([4]usize{ 43, 10, 1, 6 }, counts);
  }
  
  test "Flash Next strict env: unset reads the caller default and every row keeps its blank contract" {

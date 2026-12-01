@@ -1,0 +1,723 @@
+diff --git a/docs/recipes/flash-next-cuda.md b/docs/recipes/flash-next-cuda.md
+index 1a1bd2de..3f5b706e 100644
+--- a/docs/recipes/flash-next-cuda.md
++++ b/docs/recipes/flash-next-cuda.md
+@@ -60,6 +60,14 @@ tensorfold-native serve nvidia/Qwen3.8-Flash-Next-NVFP4 --tp 2 --rank 0 --master
+ The pipeline adapts MiaAI-Lab's MIT recipe patch0014 and retains the same packed weights, BF16 activations,
+ 16-term dots, scale-FMA order and epilogue. This is an unqualified opt-in pending the GPU gates.
+ 
++`TF_FLASHNEXT_PROMPT_FP4_TC=1` (sm_120a / sm_121a) runs the routed experts' gate-up on the block-scaled FP4 mma
++(`mxf4nvf4`, m16n8k64): each pass's rows are quantized to NVFP4 (an e4m3 scale per 16 inputs under a per-row power of
++two, `tf_nvfp4_quant_rows`) and multiplied with the same packed NVFP4 weights. `2` also runs the down projection there.
++Unset or `0` keeps the W4A16 kernels above, bit for bit. The FP4 form takes every pass size (prompt, verify, decode), so
++a reply still does not depend on chunking, cached prefixes, drafts or concurrency (`tools/exact.py`, also `--pad`), but
++it is W4A4 arithmetic: replies differ from the W4A16 ones. On a GB10 it cuts the 16k prompt's routed gate-up from
++about 1.17 s to 0.6 s; decode gets slightly slower. Opt-in only.
++
+ `tf-cuda-test nvfp4-fact` compares both prompt forms with the decode bytes on skewed routes, row and column tails,
+ odd K32 groups and shared-expert skips. The normal CUDA kernel contract adds both replacement kernels and their
+ rounding-order controls. Their compiler resource slots remain pending until measured for each served SM.
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index ef385b8b..417b08c3 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -97,7 +97,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "fp8_experts", .flags = &.{"-O3"}, .native_fp = true }, // fp8/experts.cu device code, fp8_experts_v6
+     .{ .name = "exlr8", .flags = &.{ "-O3", "--fmad=false" } }, // ours: EXLR8 lane projections, the Metal kernels' order
+     .{ .name = "exlr8_dense", .flags = &.{ "-O3", "--fmad=false" } }, // ours: EXLR8 dense matrices by row, the Metal order
+-    .{ .name = "nvfp4_experts_tile", .flags = &.{"-O3"}, .min_sm = 80 },
++    .{ .name = "nvfp4_experts_tile", .flags = &.{"-O3"}, .min_sm = 80, .arch_specific = true }, // sm_121a: the FP4 tiles' block-scaled mma
+     .{ .name = "experts_bf16", .flags = &.{"-O3"} }, // ours: grouped bf16 experts on the plan, mma fragment blocks
+     .{ .name = "experts_mxfp4", .flags = &.{"-O3"} }, // ours: grouped MXFP4 experts as stored, experts_bf16's chain
+     .{ .name = "nvfp4_experts", .flags = &.{"-O3"} }, // nvfp4/experts.cu's device code, the NVFP4 expert kernels
+diff --git a/zig/kernels/cuda/nvfp4_experts_tile.cu b/zig/kernels/cuda/nvfp4_experts_tile.cu
+index 52b9913f..014cb191 100644
+--- a/zig/kernels/cuda/nvfp4_experts_tile.cu
++++ b/zig/kernels/cuda/nvfp4_experts_tile.cu
+@@ -204,3 +204,306 @@ __device__ __forceinline__ void tile_body(const __nv_bfloat16* __restrict__ X, i
+   }
+ TF_TILE4(tf_nvfp4_tile_swiglu, 2, 2, 4, 4)
+ TF_TILE4(tf_nvfp4_tile_down_f32, 1, 0, 2, 3)
++
++// ---- Wave 3 ----
++// TF_FLASHNEXT_PROMPT_FP4_TC (sm_121a): rows quantized to NVFP4 (tf_nvfp4_quant_rows) times the same packed weights
++// on the block-scaled FP4 mma (mxf4nvf4, m16n8k64). Not bit-exact with the tiles above (W4A4, not W4A16): an opt-in.
++// 8 warps a CTA; a warp pair shares one 32-column block's staged weights, warp q taking n8 tiles 2q, 2q + 1.
++#include "mma4.cuh"
++#include "nvfp4q.cuh"
++
++namespace tf_nvfp4_tile2 {
++
++using tf_nvfp4_tile::BLOCK4;
++using tf_nvfp4_tile::XBYTES_PER_TILE;
++using tf_common::cp4;
++using tf_common::fp4pair;
++using tf_common::e4m3f;
++
++constexpr int WARPS = 8, CBS = WARPS / 2;
++
++template <int EPI, int M, int RT>
++__device__ __forceinline__ void epi2(const float (&acc)[M][RT][2][4], int r, void* out, int N, int col0, int pr0, int pr1,
++                                     bool v0, bool v1, float limit) {
++#pragma unroll
++  for (int h = 0; h < 2; ++h) {
++    if (!(h ? v1 : v0)) continue;
++    const size_t row = (size_t)(h ? pr1 : pr0) * N;
++#pragma unroll
++    for (int j = 0; j < 2; ++j) {
++      const int col = col0 + 8 * j;
++      const float a0 = acc[0][r][j][2 * h], a1 = acc[0][r][j][2 * h + 1];
++      if constexpr (EPI == 0) {
++        *reinterpret_cast<float2*>(reinterpret_cast<float*>(out) + row + col) = make_float2(a0, a1);
++      } else {
++        const float o0 = swiglu(a0, acc[M - 1][r][j][2 * h], limit), o1 = swiglu(a1, acc[M - 1][r][j][2 * h + 1], limit);
++        *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<__nv_bfloat16*>(out) + row + col) = __floats2bfloat162_rn(o0, o1);
++      }
++    }
++  }
++}
++
++// ---- Track A: NVFP4 rows ----
++// A row's codes, a 64-input step at a time (32 bytes): logical byte B at 8 * ((B >> 2) & 3) + 4 * (B >> 4) + (B & 3),
++// so lane t's a0 / a2 are one 8-byte load. Logical input l of a 16-block is the block's input
++// (l & 12) | (l & 1) << 1 | (l >> 1) & 1: the order the weights' bytes land in after prmt (fp4b below). A weight
++// word's lane t holds inputs 4t .. 4t + 3 of each 16-block (the X staging above permutes k the same way).
++// rowfac = 1 / g, g a power of two putting the row's amax / 6 at e4m3's top (448); block scales e4m3(g * amax_b / 6).
++__device__ __forceinline__ int lphys(int l) { return (l & 12) | ((l & 1) << 1) | ((l >> 1) & 1); }
++
++__device__ __forceinline__ float max_nan(float a, float b) { return (a > b || a != a) ? a : b; }
++
++// lane (g, t)'s B register for one k32 group: source lanes 4g + 2(t & 1) and + 1, bytes (h, h + 2), h = t >> 1
++__device__ __forceinline__ uint32_t fp4b(uint32_t wa, uint32_t wb, uint32_t sel) { return __byte_perm(wa, wb, sel); }
++
++template <int EPI, int M, int RT>
++__device__ __forceinline__ void epi4(float (&acc)[M][RT][2][4], int r, void* out, int N, int col0, int pr0, int pr1, bool v0,
++                                     bool v1, float f0, float f1, float limit) {
++#pragma unroll
++  for (int m = 0; m < M; ++m)
++#pragma unroll
++    for (int j = 0; j < 2; ++j) {
++      acc[m][r][j][0] *= f0;
++      acc[m][r][j][1] *= f0;
++      acc[m][r][j][2] *= f1;
++      acc[m][r][j][3] *= f1;
++    }
++  epi2<EPI, M, RT>(acc, r, out, N, col0, pr0, pr1, v0, v1, limit);
++}
++
++constexpr int XROW = 32;  // a row's step codes
++template <int M, int RT>
++struct Geo4 {
++  static constexpr int XC = 64 * XROW, XS = 64 * 4, WSLAB = 2 * M * BLOCK4 * 16, STRIDE = XC + XS + CBS * WSLAB;
++};
++
++template <int M, int EPI, int RT, int S>
++__device__ __forceinline__ void qchunk4(char* smem, const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xsc,
++                                        const float* __restrict__ rowfac, int slots, int K, const uint4* blk, bool active,
++                                        const float* __restrict__ scale, int e, int KS, const int* __restrict__ members,
++                                        int first, int cnt, int r0, void* out, int N, int cb, float limit, int tid, int lane,
++                                        int gq, int t, int c, int q) {
++  using G = Geo4<M, RT>;
++  // staging: rows (RT * 16) x (2 x 16 B codes + 4 B scales); thread tid takes row tid >> 1, half tid & 1
++  const int srow = tid >> 1, shalf = tid & 1;
++  const bool sok = srow < RT * 16 && r0 + srow < cnt;
++  const int spr = sok ? __ldg(members + first + r0 + srow) : 0;
++  const int sx = slots ? spr / slots : spr;
++  const uint8_t* csrc = codes + (size_t)sx * (K / 2) + shalf * 16;
++  const uint8_t* ssrc = xsc + (size_t)sx * (K / 16);
++  auto stage = [&](int s, int slot) {
++    char* base = smem + slot * G::STRIDE;
++    if (sok) {
++      cp16(base + srow * XROW + shalf * 16, csrc + s * 32);
++      if (!shalf) cp4(base + G::XC + srow * 4, ssrc + s * 4);
++    }
++    if (active) {
++      const uint4* src = blk + (size_t)s * (2 * M * BLOCK4);
++      char* dst = base + G::XC + G::XS + c * G::WSLAB;
++#pragma unroll
++      for (int i = q * 32 + lane; i < 2 * M * BLOCK4; i += 64) cp16(dst + i * 16, src + i);
++    }
++  };
++  bool v0[RT], v1[RT];
++  int pr0[RT], pr1[RT];
++#pragma unroll
++  for (int r = 0; r < RT; ++r) {
++    const int b = r0 + 16 * r;
++    v0[r] = b + gq < cnt;
++    v1[r] = b + gq + 8 < cnt;
++    pr0[r] = v0[r] ? __ldg(members + first + b + gq) : 0;
++    pr1[r] = v1[r] ? __ldg(members + first + b + gq + 8) : 0;
++  }
++  float acc[M][RT][2][4];
++#pragma unroll
++  for (int m = 0; m < M; ++m)
++#pragma unroll
++    for (int r = 0; r < RT; ++r)
++#pragma unroll
++      for (int j = 0; j < 2; ++j) acc[m][r][j][0] = acc[m][r][j][1] = acc[m][r][j][2] = acc[m][r][j][3] = 0.f;
++  // rows staged past cnt hold stale bytes: their sums are never stored, and a row's mma only reads its own row
++  const uint32_t wsel = (t >> 1) ? 0x7531u : 0x6420u;
++  const int bs = 2 * 0 + (gq & 1);
++#pragma unroll
++  for (int s = 0; s < S - 1; ++s) {
++    if (s < KS) stage(s, s);
++    cp_commit();
++  }
++  for (int s = 0; s < KS; ++s) {
++    cp_wait<S - 2>();
++    __syncthreads();
++    if (s + S - 1 < KS) stage(s + S - 1, (s + S - 1) % S);
++    cp_commit();
++    if (active) {
++      const char* base = smem + (s % S) * G::STRIDE;
++      uint32_t a[RT][4], sa[RT];
++#pragma unroll
++      for (int r = 0; r < RT; ++r) {
++        const uint2 lo = *reinterpret_cast<const uint2*>(base + (16 * r + gq) * XROW + 8 * t);
++        const uint2 hi = *reinterpret_cast<const uint2*>(base + (16 * r + gq + 8) * XROW + 8 * t);
++        a[r][0] = lo.x;
++        a[r][1] = hi.x;
++        a[r][2] = lo.y;
++        a[r][3] = hi.y;
++        sa[r] = *reinterpret_cast<const uint32_t*>(base + G::XC + (16 * r + gq + 8 * (t & 1)) * 4);
++      }
++      const char* wsm = base + G::XC + G::XS + c * G::WSLAB;
++#pragma unroll
++      for (int m = 0; m < M; ++m) {
++        uint32_t bw[2][2], sb[2][2];  // [k32 group][j]: B register, the group's two scale bytes (h0, h1)
++#pragma unroll
++        for (int gg = 0; gg < 2; ++gg) {
++          const char* p = wsm + (gg * M + m) * BLOCK4 * 16;
++          const uint4 A = *reinterpret_cast<const uint4*>(p + (4 * gq + 2 * (t & 1)) * 16);
++          const uint4 B = *reinterpret_cast<const uint4*>(p + (4 * gq + 2 * (t & 1) + 1) * 16);
++          const uint4 Sc = *reinterpret_cast<const uint4*>(p + 512 + (gq >> 1) * 16);
++          // n8 tile j = 2q + jj: words j of the source lanes; scale words j >> 1 = q (h0) and 2 + q (h1)
++          const uint32_t s0 = q ? Sc.y : Sc.x, s1 = q ? Sc.w : Sc.z;
++#pragma unroll
++          for (int jj = 0; jj < 2; ++jj) {
++            const int j = 2 * q + jj;
++            bw[gg][jj] = fp4b(comp(A, j), comp(B, j), wsel);
++            const uint32_t b = 2 * jj + bs;  // byte (j & 1) * 2 + (g & 1)
++            sb[gg][jj] = __byte_perm(s0, s1, b | ((b + 4) << 4));
++          }
++        }
++#pragma unroll
++        for (int jj = 0; jj < 2; ++jj) {
++          const uint32_t sbj = __byte_perm(sb[0][jj], sb[1][jj], 0x5410u);
++#pragma unroll
++          for (int r = 0; r < RT; ++r) mma4::mma_fp4(acc[m][r][jj], a[r], bw[0][jj], bw[1][jj], sa[r], sbj);
++        }
++      }
++    }
++  }
++  cp_wait<0>();
++  __syncthreads();
++  if (!active) return;
++#pragma unroll
++  for (int m = 0; m < M; ++m) {
++    const float gs = __ldg(scale + e * M + m);
++#pragma unroll
++    for (int r = 0; r < RT; ++r)
++#pragma unroll
++      for (int j = 0; j < 2; ++j)
++#pragma unroll
++        for (int k = 0; k < 4; ++k) acc[m][r][j][k] *= gs;
++  }
++#pragma unroll
++  for (int r = 0; r < RT; ++r) {
++    const float f0 = v0[r] ? __ldg(rowfac + (slots ? pr0[r] / slots : pr0[r])) : 0.f;
++    const float f1 = v1[r] ? __ldg(rowfac + (slots ? pr1[r] / slots : pr1[r])) : 0.f;
++    epi4<EPI, M, RT>(acc, r, out, N, cb * COLS + 16 * q + 2 * t, pr0[r], pr1[r], v0[r], v1[r], f0, f1, limit);
++  }
++}
++
++template <int M, int EPI, int RTMAX, int S>
++__device__ __forceinline__ void body4(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xsc,
++                                      const float* __restrict__ rowfac, int slots, int K, const uint4* __restrict__ W,
++                                      const float* __restrict__ scale, int NB, const int* __restrict__ items,
++                                      const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out,
++                                      int N, float limit, int skip) {
++  extern __shared__ __align__(16) char smem[];
++  const int tid = threadIdx.x, lane = tid & 31, gq = lane >> 2, t = lane & 3, wp = tid >> 5, c = wp >> 1, q = wp & 1;
++  const int groups = (NB + CBS - 1) / CBS, KS = K / 64;
++  const int units = __ldg(counts) * groups;
++  for (int unit = blockIdx.x; unit < units; unit += gridDim.x) {
++    const int it = unit / groups, cg = unit - it * groups;
++    const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
++    if (e == skip) continue;
++    const int cb = cg * CBS + c;
++    const bool active = cb < NB;
++    const uint4* blk = W + ((size_t)e * NB + (active ? cb : 0)) * (size_t)(K / 32) * (M * BLOCK4);
++    for (int r0 = 0; r0 < cnt;) {
++      const int rt = (cnt - r0 + 15) >> 4;
++      if (rt >= 4) {
++        qchunk4<M, EPI, 4, S>(smem, codes, xsc, rowfac, slots, K, blk, active, scale, e, KS, members, first, cnt, r0, out, N, cb, limit, tid, lane, gq, t, c, q);
++        r0 += 64;
++      } else if (rt == 3) {
++        qchunk4<M, EPI, 3, S>(smem, codes, xsc, rowfac, slots, K, blk, active, scale, e, KS, members, first, cnt, r0, out, N, cb, limit, tid, lane, gq, t, c, q);
++        r0 += 48;
++      } else if (rt == 2) {
++        qchunk4<M, EPI, 2, S>(smem, codes, xsc, rowfac, slots, K, blk, active, scale, e, KS, members, first, cnt, r0, out, N, cb, limit, tid, lane, gq, t, c, q);
++        r0 += 32;
++      } else {
++        qchunk4<M, EPI, 1, S>(smem, codes, xsc, rowfac, slots, K, blk, active, scale, e, KS, members, first, cnt, r0, out, N, cb, limit, tid, lane, gq, t, c, q);
++        r0 += 16;
++      }
++    }
++  }
++}
++
++}  // namespace tf_nvfp4_tile2
++
++#define TF_TILE_FP4(NAME, M, EPI, S)                                                                               \
++  extern "C" __global__ void __launch_bounds__(256, 2)                                                           \
++      NAME(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xsc, const float* __restrict__ rowfac,   \
++           int slots, int K, const uint4* __restrict__ W, const float* __restrict__ scale, int NB,                \
++           const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,        \
++           void* __restrict__ out, int N, float limit, int skip) {                                               \
++    tf_nvfp4_tile2::body4<M, EPI, 4, S>(codes, xsc, rowfac, slots, K, W, scale, NB, items, counts, members, out, N, limit, skip); \
++  }
++TF_TILE_FP4(tf_nvfp4_fp4_swiglu, 2, 2, 3)
++TF_TILE_FP4(tf_nvfp4_fp4_down_f32, 1, 0, 4)
++
++// rows x [rows][ldx] bf16 to NVFP4 codes [rows][K / 2] (the step order above), e4m3 scales [rows][K / 16], rowfac [rows]:
++// a warp a row. K % 64 == 0.
++extern "C" __global__ void __launch_bounds__(256)
++    tf_nvfp4_quant_rows(const __nv_bfloat16* __restrict__ x, int ldx, int rows, int K, uint8_t* __restrict__ codes,
++                        uint8_t* __restrict__ scales, float* __restrict__ rowfac) {
++  const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
++  if (row >= rows) return;
++  const __nv_bfloat16* src = x + (size_t)row * ldx;
++  const int nb = K / 16;
++  float amax = 0.f;
++  for (int b = lane; b < nb; b += 32) {
++    const uint4* p = reinterpret_cast<const uint4*>(src + b * 16);
++#pragma unroll
++    for (int v = 0; v < 2; ++v) {
++      const uint4 u = p[v];
++      const uint32_t w[4] = {u.x, u.y, u.z, u.w};
++#pragma unroll
++      for (int i = 0; i < 4; ++i) {
++        amax = tf_nvfp4_tile2::max_nan(amax, fabsf(__uint_as_float(w[i] << 16)));
++        amax = tf_nvfp4_tile2::max_nan(amax, fabsf(__uint_as_float(w[i] & 0xFFFF0000u)));
++      }
++    }
++  }
++#pragma unroll
++  for (int o = 16; o; o >>= 1) amax = tf_nvfp4_tile2::max_nan(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, o));
++  // g = 2^floor(log2(2688 / amax)), 1 for a zero or non-finite row
++  float g = 1.f;
++  if (amax > 0.f && amax < 3.0e38f) {
++    int ex;
++    frexpf(2688.f / amax, &ex);
++    g = ldexpf(1.f, ex - 1);
++  }
++  if (lane == 0) rowfac[row] = 1.f / g;
++  for (int b = lane; b < nb; b += 32) {
++    float f[16];
++    const uint4* p = reinterpret_cast<const uint4*>(src + b * 16);
++#pragma unroll
++    for (int v = 0; v < 2; ++v) {
++      const uint4 u = p[v];
++      const uint32_t w[4] = {u.x, u.y, u.z, u.w};
++#pragma unroll
++      for (int i = 0; i < 4; ++i) {
++        f[8 * v + 2 * i] = __uint_as_float(w[i] << 16);
++        f[8 * v + 2 * i + 1] = __uint_as_float(w[i] & 0xFFFF0000u);
++      }
++    }
++    float bm = 0.f;
++#pragma unroll
++    for (int i = 0; i < 16; ++i) bm = tf_nvfp4_tile2::max_nan(bm, fabsf(f[i]));
++    const nvfp4q::Scale sc = nvfp4q::block_scale(bm, g);
++    uint32_t wd[2] = {0u, 0u};
++#pragma unroll
++    for (int l = 0; l < 16; ++l) wd[l >> 3] |= nvfp4q::e2m1(f[tf_nvfp4_tile2::lphys(l)] * sc.mul) << (4 * (l & 7));
++    // logical bytes 8 * (b & 3) .. + 7 of step b >> 2: two words at 8t + 4c, t = (2 (b & 3) + {0, 1}) & 3, c = (b & 3) >> 1
++    const int bl = b & 3, cc = bl >> 1;
++    uint8_t* dst = codes + (size_t)row * (K / 2) + (b >> 2) * 32;
++    *reinterpret_cast<uint32_t*>(dst + 8 * ((2 * bl) & 3) + 4 * cc) = wd[0];
++    *reinterpret_cast<uint32_t*>(dst + 8 * ((2 * bl + 1) & 3) + 4 * cc) = wd[1];
++    scales[(size_t)row * nb + b] = static_cast<uint8_t>(sc.sf8);
++  }
++}
+diff --git a/zig/src/core/contract/nvfp4_tile_pending.zig b/zig/src/core/contract/nvfp4_tile_pending.zig
+index 5f9c153c..87fddb6b 100644
+--- a/zig/src/core/contract/nvfp4_tile_pending.zig
++++ b/zig/src/core/contract/nvfp4_tile_pending.zig
+@@ -4,6 +4,10 @@ const registry = @import("registry.zig");
+ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "nvfp4_experts_tile tf_nvfp4_tile_swiglu", .symbol = "tf_nvfp4_tile_swiglu", .image = "nvfp4_experts_tile", .threads = 128, .dynamic = 34816, .min_sm = 80 }, .usage = @import("registry.zig").none },
+     .{ .launch = .{ .name = "nvfp4_experts_tile tf_nvfp4_tile_down_f32", .symbol = "tf_nvfp4_tile_down_f32", .image = "nvfp4_experts_tile", .threads = 128, .dynamic = 19200, .min_sm = 80 }, .usage = @import("registry.zig").none },
++    // TF_FLASHNEXT_PROMPT_FP4_TC (the host refuses it below sm_120; the images below hold a trap)
++    .{ .launch = .{ .name = "nvfp4_experts_tile tf_nvfp4_fp4_swiglu", .symbol = "tf_nvfp4_fp4_swiglu", .image = "nvfp4_experts_tile", .threads = 256, .dynamic = 34560, .min_sm = 80 }, .usage = @import("registry.zig").none },
++    .{ .launch = .{ .name = "nvfp4_experts_tile tf_nvfp4_fp4_down_f32", .symbol = "tf_nvfp4_fp4_down_f32", .image = "nvfp4_experts_tile", .threads = 256, .dynamic = 27648, .min_sm = 80 }, .usage = @import("registry.zig").none },
++    .{ .launch = .{ .name = "nvfp4_experts_tile tf_nvfp4_quant_rows", .symbol = "tf_nvfp4_quant_rows", .image = "nvfp4_experts_tile", .threads = 256, .min_sm = 80 }, .usage = @import("registry.zig").none },
+ };
+ test "K32 expert tile records require independent compiler measurements on every served SM" {
+     for (records) |record| try std.testing.expectEqual(@as(usize, 5), try registry.checkCuda(std.testing.allocator, &.{record}, true));
+diff --git a/zig/src/cuda/experts_tile.zig b/zig/src/cuda/experts_tile.zig
+index 81913577..63f585b2 100644
+--- a/zig/src/cuda/experts_tile.zig
++++ b/zig/src/cuda/experts_tile.zig
+@@ -15,33 +15,75 @@ pub fn mode(value: ?[]const u8) !Mode {
+     if (std.mem.eql(u8, v, "2")) return .both;
+     return error.BadPromptExpertTile;
+ }
++/// TF_FLASHNEXT_PROMPT_FP4_TC: prompt tiles on the block-scaled FP4 mma (sm_121a), rows quantized to NVFP4 a pass.
++/// 0 off (W4A16, the exact tiles), 1 gate/up only, 2 gate/up and down. Not bit-exact: an opt-in.
++pub const Fp4 = enum(u8) { off = 0, up = 1, both = 2 };
++pub fn fp4Mode(value: ?[]const u8) !Fp4 {
++    const v = value orelse return .off;
++    if (std.mem.eql(u8, v, "0")) return .off;
++    if (std.mem.eql(u8, v, "1")) return .up;
++    if (std.mem.eql(u8, v, "2")) return .both;
++    return error.BadPromptFp4Tc;
++}
++/// The mode from the environment (an invalid value reads as off here; Kernels.load refuses it).
++pub fn fp4Env() Fp4 {
++    return fp4Mode(if (std.c.getenv("TF_FLASHNEXT_PROMPT_FP4_TC")) |v| std.mem.span(v) else null) catch .off;
++}
++/// A pass's NVFP4 rows scratch: codes [rows][k/2], e4m3 scales [rows][k/16], per-row factors [rows]; codes 0: none.
++pub const Rows4 = struct {
++    codes: u64 = 0,
++    scales: u64 = 0,
++    rowfac: u64 = 0,
++    rows: usize = 0,
++    pub fn withRows(q: Rows4, rows: usize) Rows4 {
++        var r = q;
++        r.rows = rows;
++        return r;
++    }
++};
++
+ pub const Tile = struct {
+     mod: Module,
+     fns: [2]Function,
+     resident: [2]usize,
+     selection: Mode,
++    fp4: Fp4 = .off,
++    /// swiglu, down_f32, quant_rows
++    fp4_fns: [3]Function = undefined,
++    fp4_resident: [2]usize = .{ 0, 0 },
++    pub const fp4_symbols = [3][:0]const u8{ "tf_nvfp4_fp4_swiglu", "tf_nvfp4_fp4_down_f32", "tf_nvfp4_quant_rows" };
++    pub const fp4_shared = [2]u32{ 3 * (2048 + 256 + 4 * 2 * 2 * 576), 4 * (2048 + 256 + 4 * 2 * 576) };
+     pub const symbols = [2][:0]const u8{ "tf_nvfp4_tile_swiglu", "tf_nvfp4_tile_down_f32" };
+     pub const shared = [2]u32{ 4 * (4096 + 4 * 2 * 576), 3 * (4096 + 4 * 576) };
+-    pub fn load(d: *const Driver, sms: usize, selection: Mode) !Tile {
+-        if (selection == .off) return error.PromptExpertTileDisabled;
++    pub fn load(d: *const Driver, sms: usize, selection: Mode, fp4: Fp4) !Tile {
++        if (selection == .off and fp4 == .off) return error.PromptExpertTileDisabled;
+         const kernels = @import("kernels.zig");
+         if (!kernels.available) return error.BuiltWithoutKernels;
+         var m = try Module.load(d, kernels.nvfp4_experts_tile);
+         errdefer m.unload();
+-        var tile: Tile = .{ .mod = m, .fns = undefined, .resident = undefined, .selection = selection };
++        var tile: Tile = .{ .mod = m, .fns = undefined, .resident = undefined, .selection = selection, .fp4 = fp4 };
+         for (symbols, shared, &tile.fns, &tile.resident) |name, bytes, *f, *resident| {
+             f.* = try m.function(name);
+             resident.* = @max(1, try f.occupancy(128, bytes)) * sms;
+         }
++        if (fp4 != .off) {
++            for (fp4_symbols, &tile.fp4_fns) |name, *f| f.* = try m.function(name);
++            for (fp4_shared, tile.fp4_fns[0..2], &tile.fp4_resident) |bytes, f, *resident| resident.* = @max(1, try f.occupancy(256, bytes)) * sms;
++        }
+         return tile;
+     }
+     pub fn unload(t: *Tile) void {
+         t.mod.unload();
+     }
++    /// The W4A16 tile's epilogues (TF_FLASHNEXT_PROMPT_EXPERT_TILE).
+     pub fn takes(t: *const Tile, epi: experts.Epi) bool {
+         return t.selection != .off and (epi == .up or (epi == .down_f32 and t.selection == .both));
+     }
+-    pub fn run(t: *const Tile, s: Stream, epi: experts.Epi, in: experts.Rows, l: experts.Layer, p: grouped.Plan, out: u64, items: usize, skip: i32) !void {
++    pub fn fp4Takes(t: *const Tile, epi: experts.Epi) bool {
++        return t.fp4 != .off and (epi == .up or (epi == .down_f32 and t.fp4 == .both));
++    }
++    pub fn run(t: *const Tile, s: Stream, epi: experts.Epi, in: experts.Rows, l: experts.Layer, p: grouped.Plan, out: u64, items: usize, skip: i32, q: Rows4) !void {
++        if (t.fp4Takes(epi) and q.codes != 0 and !(epi == .up and l.relu2)) return t.runFp4(s, epi, in, l, p, out, items, skip, q);
+         if (!t.takes(epi) or (epi == .up and l.relu2)) return error.EpilogueNotBuilt;
+         const gate = epi == .up;
+         const index: usize = if (gate) 0 else 1;
+@@ -64,6 +106,36 @@ pub const Tile = struct {
+         a.add(skip);
+         try launch.launch(t.fns[index], .{ .grid = .{ .x = @intCast(grid) }, .block = .{ .x = 128 }, .shared = shared[index] }, s, &a);
+     }
++    /// The rows (q.rows of in.x) to NVFP4 in q, then the FP4 tile on them: same plan, weights and outputs as run.
++    fn runFp4(t: *const Tile, s: Stream, epi: experts.Epi, in: experts.Rows, l: experts.Layer, p: grouped.Plan, out: u64, items: usize, skip: i32, q: Rows4) !void {
++        const gate = epi == .up;
++        const index: usize = if (gate) 0 else 1;
++        const n = if (gate) l.width else l.dims;
++        const k = if (gate) l.dims else l.width;
++        if (n == 0 or k == 0 or n % 32 != 0 or k % 64 != 0 or in.stride < k) return error.BadExpertShape;
++        if (q.rows == 0) return;
++        var qa: launch.Args = .{};
++        qa.add(in.x);
++        qa.add(@as(i32, @intCast(in.stride)));
++        qa.add(@as(i32, @intCast(q.rows)));
++        qa.add(@as(i32, @intCast(k)));
++        for ([_]u64{ q.codes, q.scales, q.rowfac }) |v| qa.add(v);
++        try launch.launch(t.fp4_fns[2], .{ .grid = .{ .x = @intCast((q.rows + 7) / 8) }, .block = .{ .x = 256 } }, s, &qa);
++        const grid = @min(items * ((n / 32 + 3) / 4), t.fp4_resident[index]);
++        if (grid == 0) return;
++        var a: launch.Args = .{};
++        for ([_]u64{ q.codes, q.scales, q.rowfac }) |v| a.add(v);
++        a.add(@as(i32, @intCast(if (gate) in.slots else 0)));
++        a.add(@as(i32, @intCast(k)));
++        a.add(if (gate) l.up else l.down);
++        a.add(if (gate) l.up_scale else l.down_scale);
++        a.add(@as(i32, @intCast(n / 32)));
++        for ([_]u64{ p.items, p.counts, p.members, out }) |v| a.add(v);
++        a.add(@as(i32, @intCast(n)));
++        a.add(if (gate) l.limit else @as(f32, 0));
++        a.add(skip);
++        try launch.launch(t.fp4_fns[index], .{ .grid = .{ .x = @intCast(grid) }, .block = .{ .x = 256 }, .shared = fp4_shared[index] }, s, &a);
++    }
+ };
+ test {
+     _ = @import("experts_tile_test.zig");
+diff --git a/zig/src/cuda/experts_tile_test.zig b/zig/src/cuda/experts_tile_test.zig
+index dd320504..01dc1735 100644
+--- a/zig/src/cuda/experts_tile_test.zig
++++ b/zig/src/cuda/experts_tile_test.zig
+@@ -41,25 +41,25 @@ test "K32 expert tile: actual launch preserves every pointer, scalar and ragged
+     const stream: @import("stream.zig").Stream = .{ .d = &d, .handle = null };
+     Mock.calls = 0;
+     Mock.failed = false;
+-    try k.run(stream, .up, .{ .x = 10, .stride = 2560, .slots = 9 }, layer, plan, 110, 5, 128);
++    try k.run(stream, .up, .{ .x = 10, .stride = 2560, .slots = 9 }, layer, plan, 110, 5, 128, .{});
+     try t.expectEqual([7]u32{ 15, 1, 1, 128, 1, 1, 34816 }, Mock.cfg);
+     try t.expectEqual([14]u64{ 10, 2560, 9, 20, 40, 80, 10, 60, 70, 80, 110, 320, @as(u32, @bitCast(@as(f32, 3))), 128 }, Mock.values);
+-    try k.run(stream, .down_f32, .{ .x = 120, .stride = 320, .slots = 9 }, layer, plan, 130, 5, -1);
++    try k.run(stream, .down_f32, .{ .x = 120, .stride = 320, .slots = 9 }, layer, plan, 130, 5, -1, .{});
+     try t.expectEqual([7]u32{ 11, 1, 1, 128, 1, 1, 19200 }, Mock.cfg);
+     try t.expectEqual([14]u64{ 120, 320, 0, 30, 50, 10, 80, 60, 70, 80, 130, 2560, 0, 0xffffffff }, Mock.values);
+     const calls = Mock.calls;
+-    try k.run(stream, .up, .{ .x = 10, .stride = 2560 }, layer, plan, 110, 0, -1);
++    try k.run(stream, .up, .{ .x = 10, .stride = 2560 }, layer, plan, 110, 0, -1, .{});
+     try t.expectEqual(calls, Mock.calls);
+     Mock.failed = true;
+-    try t.expectError(error.NotReady, k.run(stream, .up, .{ .x = 10, .stride = 2560 }, layer, plan, 110, 1, -1));
++    try t.expectError(error.NotReady, k.run(stream, .up, .{ .x = 10, .stride = 2560 }, layer, plan, 110, 1, -1, .{}));
+     try t.expectEqual(calls + 1, Mock.calls);
+     Mock.failed = false;
+     var bad = layer;
+     bad.width = 33;
+-    try t.expectError(error.BadExpertShape, k.run(stream, .up, .{ .x = 10, .stride = 2560 }, bad, plan, 110, 1, -1));
+-    try t.expectError(error.EpilogueNotBuilt, k.run(stream, .down_bf16, .{ .x = 10, .stride = 2560 }, layer, plan, 110, 1, -1));
++    try t.expectError(error.BadExpertShape, k.run(stream, .up, .{ .x = 10, .stride = 2560 }, bad, plan, 110, 1, -1, .{}));
++    try t.expectError(error.EpilogueNotBuilt, k.run(stream, .down_bf16, .{ .x = 10, .stride = 2560 }, layer, plan, 110, 1, -1, .{}));
+     bad = layer;
+     bad.relu2 = true;
+-    try t.expectError(error.EpilogueNotBuilt, k.run(stream, .up, .{ .x = 10, .stride = 2560 }, bad, plan, 110, 1, -1));
++    try t.expectError(error.EpilogueNotBuilt, k.run(stream, .up, .{ .x = 10, .stride = 2560 }, bad, plan, 110, 1, -1, .{}));
+     try t.expectEqual(calls + 1, Mock.calls);
+ }
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index 6bad1701..fb70b541 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -117,6 +117,7 @@ pub const Kernels = struct {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+         const tile_index = @import("sys").environment.read(usize, "TF_FLASHNEXT_PROMPT_EXPERT_TILE", 0) catch return error.BadPromptExpertTile;
+         const tile_mode: cuda.experts_tile.Mode = @fromBackingInt(@intCast(tile_index));
++        const fp4_mode = try cuda.experts_tile.fp4Mode(if (std.c.getenv("TF_FLASHNEXT_PROMPT_FP4_TC")) |v| std.mem.span(v) else null);
+         var k: Kernels = undefined;
+         k.forms = Forms.resolve();
+         k.tfq3 = null;
+@@ -145,7 +146,8 @@ pub const Kernels = struct {
+         errdefer k.nvfp4.unload();
+         k.fp8 = try cuda.experts.Fp8Experts.load(d, @intCast(sms));
+         errdefer k.fp8.unload();
+-        if (tile_mode != .off) k.expert_tile = try cuda.experts_tile.Tile.load(d, @intCast(sms), tile_mode);
++        if (fp4_mode != .off and (try d.currentCapability()) < 120) return error.PromptFp4NeedsSm120; // the block-scaled FP4 mma
++        if (tile_mode != .off or fp4_mode != .off) k.expert_tile = try cuda.experts_tile.Tile.load(d, @intCast(sms), tile_mode, fp4_mode);
+         errdefer if (k.expert_tile) |*tile| tile.unload();
+         k.sum = try k.batch.function("fn_sum_slices");
+         k.moe_sum = try k.batch.function("fn_moe_sum");
+diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
+index 4503835e..7e40d03f 100644
+--- a/zig/src/families/flashnext/cuda_batch_state.zig
++++ b/zig/src/families/flashnext/cuda_batch_state.zig
+@@ -303,6 +303,10 @@ pub const Scratch = struct {
+     rank: u64 = 0,
+     hist: u64 = 0,
+     moe_act: u64 = 0,
++    /// TF_FLASHNEXT_PROMPT_FP4_TC's NVFP4 rows (the gate/up's tokens or the down's pairs): codes, scales, row factors.
++    fp4_codes: u64 = 0,
++    fp4_scales: u64 = 0,
++    fp4_rowfac: u64 = 0,
+     shared_gate: u64 = 0,
+     shared_up: u64 = 0,
+     shared_act: u64 = 0,
+@@ -382,6 +386,11 @@ pub const Scratch = struct {
+         return @alignCast(std.mem.bytesAsSlice(f32, s.host.?.bytes[hostAt(s.cap)[3]..][0 .. n * (dims / 32) * 4]));
+     }
+ 
++    /// Inputs the FP4 rows scratch holds: the gate/up's tokens or the down's pairs, whichever is more.
++    fn fp4Rows(cap: usize) usize {
++        return @max(cap * dims, cap * slots * moe_w);
++    }
++
+     /// Bytes `alloc(cap)` takes on the device.
+     pub fn bytes(cap: usize, z: Sizes) usize {
+         const head_rows = z.head_rows;
+@@ -401,6 +410,7 @@ pub const Scratch = struct {
+         n += cap * (experts_n + 1) * 4 + pairs * 4 * 2 + pairs * 4 + items * 3 * 4 + 8 + pairs * 4 + nblk * (experts_n + 1) * 4 + pairs * 4;
+         n += cap * z.shared * 6 + cap * dims * 4;
+         n += pairs * moe_w * 2 + (pairs + z.slots) * dims * 4 + cap * dims * 2;
++        if (cuda.experts_tile.fp4Env() != .off) n += fp4Rows(cap) / 2 + fp4Rows(cap) / 16 + @max(cap, pairs) * 4;
+         n += cap * dims * 2 + cap * (dims / 32) * 4 + cap * wide * 2 + cap * dims * 2 + 4 * cap * dims * 4;
+         n += cap * wide * 2 * 2 + cap * streams * 4 + vocab * 2 + head_rows * vocab + half * 4 + 4096;
+         n += (cap + 1) * dims * 4 + cap * pocket_stride * 4;
+@@ -476,6 +486,12 @@ pub const Scratch = struct {
+         s.shared_act = try s.add(gpa, d, cap * z.shared * 2);
+         s.shared_out = try s.add(gpa, d, cap * dims * 4);
+         s.moe_act = try s.add(gpa, d, pairs * moe_w * 2);
++        if (cuda.experts_tile.fp4Env() != .off) {
++            const r4 = fp4Rows(cap);
++            s.fp4_codes = try s.add(gpa, d, r4 / 2);
++            s.fp4_scales = try s.add(gpa, d, r4 / 16);
++            s.fp4_rowfac = try s.add(gpa, d, @max(cap, pairs) * 4);
++        }
+         s.y = try s.add(gpa, d, (pairs + z.slots) * dims * 4); // a spare row: the exchange's odd-row pad
+         s.branch = try s.add(gpa, d, cap * dims * 2);
+         s.moe_f32 = try s.add(gpa, d, (cap + 1) * dims * 4);
+diff --git a/zig/src/families/flashnext/cuda_disk.zig b/zig/src/families/flashnext/cuda_disk.zig
+index ba73b7c9..ebca2b41 100644
+--- a/zig/src/families/flashnext/cuda_disk.zig
++++ b/zig/src/families/flashnext/cuda_disk.zig
+@@ -124,6 +124,7 @@ pub fn policyOf(c: anytype) [13]u64 {
+     grids.update(std.mem.asBytes(&k.nvfp4.resident));
+     grids.update(std.mem.asBytes(&k.fp8.resident));
+     if (k.expert_tile) |x| grids.update(std.mem.asBytes(&x.resident));
++    if (k.expert_tile) |x| if (x.fp4 != .off) grids.update(&.{ 'f', 'p', '4', @intFromEnum(x.fp4) }); // TF_FLASHNEXT_PROMPT_FP4_TC; off: unchanged
+     grids.update(std.mem.asBytes(&k.native_lane.prompt_sms)); // a BF16 prompt tile runs over half these SMs' worth
+     grids.update(std.mem.asBytes(&f.mx_min_n)); // TF_FLASHNEXT_PROMPT_MX128: the MXFP8 projections on the relaxed prompt tile
+     if (f.shared_mx) grids.update("shared_mx"); // TF_FLASHNEXT_PROMPT_SHARED_MX; off leaves the key as it was
+diff --git a/zig/src/families/flashnext/cuda_moe_native.zig b/zig/src/families/flashnext/cuda_moe_native.zig
+index 50d54978..bcf12728 100644
+--- a/zig/src/families/flashnext/cuda_moe_native.zig
++++ b/zig/src/families/flashnext/cuda_moe_native.zig
+@@ -37,8 +37,9 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
+             const pt = nvfp4_tile.size(self.k, n);
+             try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
+             const items = cuda.grouped.maxItems(pairs, e, pt);
+-            try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
+-            try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
++            const q4: cuda.experts_tile.Rows4 = .{ .codes = s.fp4_codes, .scales = s.fp4_scales, .rowfac = s.fp4_rowfac };
++            try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip, q4.withRows(n));
++            try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip, q4.withRows(pairs));
+         },
+         .fp8g => try fp8(self.k, self.stream, s.picks, s.mixed, owned.view(), plan, pairs, n, s.y, s.moe_act, s.slots),
+         else => return error.UnsupportedQuantization,
+diff --git a/zig/src/families/flashnext/cuda_nvfp4_tile.zig b/zig/src/families/flashnext/cuda_nvfp4_tile.zig
+index 3c513a81..a5a35bbb 100644
+--- a/zig/src/families/flashnext/cuda_nvfp4_tile.zig
++++ b/zig/src/families/flashnext/cuda_nvfp4_tile.zig
+@@ -15,8 +15,12 @@ pub fn size(k: anytype, n: usize) usize {
+ }
+ 
+ /// Prompt tiles may select the K32 pipeline; decode calls take the decode form in equal waves; same bits.
+-pub fn run(k: anytype, pt: usize, s: cuda.Stream, epi: cuda.experts.Epi, in: cuda.experts.Rows, l: cuda.experts.Layer, p: cuda.grouped.Plan, out: u64, items: usize, skip: i32) !void {
+-    if (pt != 16) if (k.expert_tile) |*tile| if (tile.takes(epi)) return tile.run(s, epi, in, l, p, out, items, skip);
++/// `q`: the pass's NVFP4 rows scratch, which TF_FLASHNEXT_PROMPT_FP4_TC's tiles take (none: the W4A16 tiles).
++/// The FP4 tiles take an epilogue at every pass size (decode and verify too): a row's W4A4 sums then do not depend on
++/// the pass it lands in (chunking, cached prefixes, drafts), as the W4A16 forms' do not.
++pub fn run(k: anytype, pt: usize, s: cuda.Stream, epi: cuda.experts.Epi, in: cuda.experts.Rows, l: cuda.experts.Layer, p: cuda.grouped.Plan, out: u64, items: usize, skip: i32, q: cuda.experts_tile.Rows4) !void {
++    if (k.expert_tile) |*tile| if (tile.fp4Takes(epi) and q.codes != 0) return tile.run(s, epi, in, l, p, out, items, skip, q);
++    if (pt != 16) if (k.expert_tile) |*tile| if (tile.takes(epi)) return tile.run(s, epi, in, l, p, out, items, skip, .{});
+     const launch = if (pt == 16) &cuda.experts_waves.run else &cuda.experts.Nvfp4Experts.runFact;
+     return launch(&k.nvfp4, s, epi, in, l, p, out, items, skip);
+ }
+diff --git a/zig/src/families/flashnext/cuda_nvfp4_tile_test.zig b/zig/src/families/flashnext/cuda_nvfp4_tile_test.zig
+index 6cbf5df1..b1bc02a9 100644
+--- a/zig/src/families/flashnext/cuda_nvfp4_tile_test.zig
++++ b/zig/src/families/flashnext/cuda_nvfp4_tile_test.zig
+@@ -33,29 +33,29 @@ test "K32 family dispatch: flag off, decode and up-only fallback keep the actual
+     const s: cuda.Stream = .{ .d = &driver, .handle = null };
+     const layer: cuda.experts.Layer = .{ .format = .nvfp4, .up = 20, .down = 30, .up_scale = 40, .down_scale = 50, .width = 160, .dims = 256, .experts = 6, .limit = 3 };
+     const plan: cuda.grouped.Plan = .{ .items = 60, .counts = 70, .members = 80, .rank = 90, .hist = 100 };
+-    try tile.run(&k, 64, s, .up, .{ .x = 10, .stride = 256, .slots = 3 }, layer, plan, 110, 3, 5);
++    try tile.run(&k, 64, s, .up, .{ .x = 10, .stride = 256, .slots = 3 }, layer, plan, 110, 3, 5, .{});
+     try t.expectEqual(@as(usize, 21), Mock.selected);
+     const baseline_up = Mock.args;
+-    try tile.run(&k, 64, s, .down_f32, .{ .x = 10, .stride = 160 }, layer, plan, 110, 3, 5);
++    try tile.run(&k, 64, s, .down_f32, .{ .x = 10, .stride = 160 }, layer, plan, 110, 3, 5, .{});
+     try t.expectEqual(@as(usize, 22), Mock.selected);
+     const baseline_down = Mock.args;
+     k.expert_tile = .{ .mod = undefined, .fns = .{ Mock.function(&driver, 31), Mock.function(&driver, 32) }, .resident = .{ 64, 64 }, .selection = .up };
+-    try tile.run(&k, 64, s, .up, .{ .x = 10, .stride = 256, .slots = 3 }, layer, plan, 110, 3, 5);
++    try tile.run(&k, 64, s, .up, .{ .x = 10, .stride = 256, .slots = 3 }, layer, plan, 110, 3, 5, .{});
+     try t.expectEqual(@as(usize, 31), Mock.selected);
+     try t.expectEqualSlices(u64, &baseline_up, &Mock.args);
+     try t.expectEqual(@as(u32, 128), Mock.threads);
+     try t.expectEqual(cuda.experts_tile.Tile.shared[0], Mock.shared);
+-    try tile.run(&k, 64, s, .down_f32, .{ .x = 10, .stride = 160 }, layer, plan, 110, 3, 5);
++    try tile.run(&k, 64, s, .down_f32, .{ .x = 10, .stride = 160 }, layer, plan, 110, 3, 5, .{});
+     try t.expectEqual(@as(usize, 22), Mock.selected);
+     try t.expectEqualSlices(u64, &baseline_down, &Mock.args);
+     k.expert_tile.?.selection = .both;
+-    try tile.run(&k, 64, s, .down_f32, .{ .x = 10, .stride = 160 }, layer, plan, 110, 3, 5);
++    try tile.run(&k, 64, s, .down_f32, .{ .x = 10, .stride = 160 }, layer, plan, 110, 3, 5, .{});
+     try t.expectEqual(@as(usize, 32), Mock.selected);
+     try t.expectEqualSlices(u64, &baseline_down, &Mock.args);
+     try t.expectEqual(cuda.experts_tile.Tile.shared[1], Mock.shared);
+     // decode, 5 blocks on 256 warps: half (fns[6]) at 3 items, classic at 30 (one wave), waves (fns[4]) at 60
+     for ([_]usize{ 3, 30, 60 }, [_]usize{ 7, 1, 5 }) |items, id| {
+-        try tile.run(&k, 16, s, .up, .{ .x = 10, .stride = 256, .slots = 3 }, layer, plan, 110, items, 5);
++        try tile.run(&k, 16, s, .up, .{ .x = 10, .stride = 256, .slots = 3 }, layer, plan, 110, items, 5, .{});
+         try t.expectEqual(id, Mock.selected);
+         try t.expectEqualSlices(u64, &baseline_up, &Mock.args);
+         try t.expectEqual(@as(u32, 128), Mock.threads);
+diff --git a/zig/tests/cuda/contract_nvfp4_fact.zig b/zig/tests/cuda/contract_nvfp4_fact.zig
+index 1e142110..aeb0347f 100644
+--- a/zig/tests/cuda/contract_nvfp4_fact.zig
++++ b/zig/tests/cuda/contract_nvfp4_fact.zig
+@@ -444,7 +444,7 @@ pub const Experts = struct {
+         } else if (fact and self.kind == .control) {
+             try self.k.runPrompt(self.rig.s, epi, in, self.layer(), self.wide, out, grouped.maxItems(self.pairs(), experts, cuda.experts.promptTile(.nvfp4)), -1);
+         } else if (fact and self.tile != null) {
+-            try self.tile.?.run(self.rig.s, epi, in, self.layer(), self.wide, out, grouped.maxItems(self.pairs(), experts, cuda.experts.promptTile(.nvfp4)), -1);
++            try self.tile.?.run(self.rig.s, epi, in, self.layer(), self.wide, out, grouped.maxItems(self.pairs(), experts, cuda.experts.promptTile(.nvfp4)), -1, .{});
+         } else if (fact) {
+             try self.k.runFact(self.rig.s, epi, in, self.layer(), self.wide, out, grouped.maxItems(self.pairs(), experts, cuda.experts.promptTile(.nvfp4)), -1);
+         } else try self.k.run(self.rig.s, epi, in, self.layer(), self.plan, out, items, -1);
+diff --git a/zig/tests/cuda/contract_nvfp4_tile.zig b/zig/tests/cuda/contract_nvfp4_tile.zig
+index aea59f3b..28e60252 100644
+--- a/zig/tests/cuda/contract_nvfp4_tile.zig
++++ b/zig/tests/cuda/contract_nvfp4_tile.zig
+@@ -21,7 +21,7 @@ pub const Group = struct {
+         errdefer self.four.unload();
+         self.one = try cuda.experts.Nvfp4Experts.loadWarps(gpu.d, sms, 1);
+         errdefer self.one.unload();
+-        self.tile = try cuda.experts_tile.Tile.load(gpu.d, sms, .both);
++        self.tile = try cuda.experts_tile.Tile.load(gpu.d, sms, .both, .off);
+         errdefer self.tile.unload();
+         self.b32 = try cuda.experts32.Nvfp4b32Experts.load(gpu.d, sms, .e2m1);
+         errdefer self.b32.unload();
+diff --git a/zig/tests/cuda/nvfp4_fact_tests.zig b/zig/tests/cuda/nvfp4_fact_tests.zig
+index d120eac3..3336dced 100644
+--- a/zig/tests/cuda/nvfp4_fact_tests.zig
++++ b/zig/tests/cuda/nvfp4_fact_tests.zig
+@@ -102,7 +102,7 @@ pub fn run(gpu: check.Gpu) !void {
+     const router = try cuda.grouped.Router.resolve(mod);
+     var kernels = try fx.load(gpu.d, @intCast(try gpu.ctx.attribute(.multiprocessor_count)));
+     defer kernels.unload();
+-    var tile_k = try cuda.experts_tile.Tile.load(gpu.d, @intCast(try gpu.ctx.attribute(.multiprocessor_count)), .both);
++    var tile_k = try cuda.experts_tile.Tile.load(gpu.d, @intCast(try gpu.ctx.attribute(.multiprocessor_count)), .both, .off);
+     defer tile_k.unload();
+     const act = [3]u64{ try r.out(pairs_most * width * 2), try r.out(pairs_most * width * 2), try r.out(pairs_most * width * 2) };
+     const out = [3]u64{ try r.out(pairs_most * d * 4), try r.out(pairs_most * d * 4), try r.out(pairs_most * d * 4) };
+@@ -116,8 +116,8 @@ pub fn run(gpu: check.Gpu) !void {
+             const items = cuda.grouped.maxItems(pairs, experts + 1, t);
+             try router.route(r.s, dp, pairs, experts + 1, t, plan);
+             if (form == 2) {
+-                try tile_k.run(r.s, .up, .{ .x = dx, .stride = d, .slots = slots }, owned.view(), plan, act[form], items, experts);
+-                try tile_k.run(r.s, .down_f32, .{ .x = act[form], .stride = width }, owned.view(), plan, out[form], items, experts);
++                try tile_k.run(r.s, .up, .{ .x = dx, .stride = d, .slots = slots }, owned.view(), plan, act[form], items, experts, .{});
++                try tile_k.run(r.s, .down_f32, .{ .x = act[form], .stride = width }, owned.view(), plan, out[form], items, experts, .{});
+             } else {
+                 const f = if (form == 0) &fx.run else &fx.runFact;
+                 try f(&kernels, r.s, .up, .{ .x = dx, .stride = d, .slots = slots }, owned.view(), plan, act[form], items, experts);
