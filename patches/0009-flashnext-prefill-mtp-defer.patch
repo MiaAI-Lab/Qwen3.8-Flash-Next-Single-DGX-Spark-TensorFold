@@ -1,0 +1,540 @@
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index 2bfb0efc7..2c27d0563 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -120,6 +120,8 @@ pub fn Pass(comptime Tri: type) type {
+         staged: bool = false,
+         /// This round's lanes take their attention in one launch a kernel (batch_lanes, TF_FLASHNEXT_ATTN_LANES).
+         lanes_attn: bool = false,
++        /// This prompt chunk produced only layer-47's KV/indexer/pool cache; its final streams await the MTP flush.
++        deferred_layer47: bool = false,
+ 
+         // ---- launches ----------------------------------------------------------------------------------------
+ 
+@@ -514,6 +516,7 @@ pub fn Pass(comptime Tri: type) type {
+             self.pos0 = pos0;
+             self.pending = null;
+             self.pending_f32 = false;
++            self.deferred_layer47 = false;
+             // the gather writes the scratch's pinned rows, so the last pass's uploads must have read them first
+             if (!self.prepared and !self.staged) try s.ready();
+             const emb = s.hostEmb(n);
+@@ -543,6 +546,10 @@ pub fn Pass(comptime Tri: type) type {
+                     if (self.pending != null) try self.writeback(0, n);
+                     try self.pleBlock(lw, ids);
+                 }
++                if (layer == layers_n - 1 and self.hooks.layer47.deferred) {
++                    try @import("cuda_mtp_stage.zig").deferLayer47(self, lw, keep);
++                    continue;
++                }
+                 if (hc.fuses(self, lw.attn_hc, n, keep.attn_hc)) {
+                     try hc.writebackNorm(self, lw.attn_hc, 0, n);
+                     try hc.readoutNative(self, lw.attn_hc, 0, n);
+@@ -574,27 +581,20 @@ pub fn Pass(comptime Tri: type) type {
+             try self.head(logits_host);
+         }
+ 
+-        /// A non-final prompt chunk on one rank that nothing taps: its last layer's MLP stream and experts go unread.
+         fn unreadTail(self: *const Self) bool {
+             const h = self.hooks;
+             return self.m.collective == null and h.logits == .none and h.streams == 0 and h.keep == null and h.moe_add == null;
+         }
+-
+         pub fn complete(self: *Self) !void {
+             if (self.m.collective) |c| return c.finish(self.stream);
+             try self.stream.synchronize();
+         }
+-
+-        /// Column tiles keep their own reduction order; each gathered row restores global vocabulary order.
+         pub fn projectHead(self: *Self, out: u64, n: usize) !void {
+             return @import("cuda_batch_head.zig").projectHead(self, out, n);
+         }
+-
+-        /// After a layer's experts, when something adds to or keeps its output: the slots' fp32 sum, adds, kept branch.
+         pub fn moeAdds(self: *Self, layer: usize, keep: LayerKeep) !void {
+             return @import("cuda_batch_moe.zig").moeAdds(self, layer, keep);
+         }
+-
+         pub fn head(self: *Self, logits_host: ?[]u8) !void {
+             return @import("cuda_batch_head.zig").head(self, logits_host);
+         }
+diff --git a/zig/src/families/flashnext/cuda_batch_head.zig b/zig/src/families/flashnext/cuda_batch_head.zig
+index 56cdd8407..0fc73da6f 100644
+--- a/zig/src/families/flashnext/cuda_batch_head.zig
++++ b/zig/src/families/flashnext/cuda_batch_head.zig
+@@ -15,6 +15,7 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
+     const mixer_keep: HcKeep = if (self.hooks.keep) |kp| kp.mixer else .{};
+     switch (self.hooks.logits) {
+         .none => {
++            if (self.deferred_layer47) return;
+             if (self.hooks.streams == 0 and mixer_keep.h == 0) return;
+             try self.writeback(0, n);
+             try self.copy(self.hooks.streams, s.h, n * wide * 2);
+diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
+index e5010b376..3b5d82fca 100644
+--- a/zig/src/families/flashnext/cuda_batch_state.zig
++++ b/zig/src/families/flashnext/cuda_batch_state.zig
+@@ -149,6 +149,7 @@ pub const Hooks = struct {
+     moe_add: ?MoeAdd = null,
+     /// The rows are prompt tokens (a fill), not a decode or verify window.
+     prompt: bool = false,
++    layer47: @import("cuda_mtp_stage.zig").Layer47Hook = .{},
+     /// The last row's scores also in seq.logits (a sync, a vocab-row copy); drafted windows' draws read device rows.
+     host_logits: bool = true,
+     /// Prompt cache marks inside this pass (TF_FLASHNEXT_KEEP_INPASS): each one's states go to its kept state's buffer.
+@@ -598,5 +599,4 @@ test {
+     _ = @import("cuda_batch_state_test.zig");
+     _ = @import("cuda_nvfp4_tile.zig");
+ }
+-
+ pub const Pg = @import("cuda_glue.zig").Pg;
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index 026e90cf6..a33f78c24 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -388,7 +388,10 @@ pub fn Namespace(comptime Tri: type) type {
+         fn dropLane(self: *Cuda, l: *Lane) void {
+             cuda.completion.drain(self.engine.driver, self.stream, "flashnext: a failed or closed lane did not drain");
+             snaps.dropPrepared(self, l);
+-            if (l.draft) |*d| d.deinit();
++            if (l.draft) |*d| {
++                d.reset();
++                d.deinit();
++            }
+             if (self.ranks) |r| r.drop(&l.seq) else if (!self.kv.close(l.from, &l.seq)) l.seq.deinit(self.gpa);
+             // the blocks after both: a state / spare swap may have left views of each in the other
+             if (l.part_draft) |b| Parts.give(&self.parts.drafts, self.gpa, b);
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index b38159ef7..2f7df31ba 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -125,6 +125,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     errdefer own.logits.free();
+     own.lanes = .empty;
+     own.next = 0;
++    if (own.head != null) own.engine.mtp_deferred = try @import("cuda_mtp_stage.zig").reserve(gpa, driver);
+     if (o.slide) own.lay = try @import("cuda_slide.zig").layoutOf(gpa, io, dir);
+     const kv = own.engine.kv;
+     const own_seq_bytes = if (kv == .fp8) prompt.seqBytesFor(kv, window, own.engine.heads) else try prompt.seqBytesPaged(window, try @import("cuda_pages.zig").pageTest(), own.engine.heads);
+diff --git a/zig/src/families/flashnext/cuda_lanes_snap.zig b/zig/src/families/flashnext/cuda_lanes_snap.zig
+index 4df048f1c..6805e3555 100644
+--- a/zig/src/families/flashnext/cuda_lanes_snap.zig
++++ b/zig/src/families/flashnext/cuda_lanes_snap.zig
+@@ -74,7 +74,10 @@ pub fn Snaps(comptime Cuda: type) type {
+             };
+             if (l.seq.fed != at) return error.NotAtMark;
+             // pending DeltaNet rows into the states first: a snapshot holds them as they stand
+-            if (l.draft) |*d| try self.ops().flushLate(&l.seq, d);
++            if (l.draft) |*d| {
++                try self.ops().flushDeferred(d);
++                try self.ops().flushLate(&l.seq, d);
++            }
+             if (self.ranks) |r| return try r.save(&l.seq, if (l.draft) |*d| d else null);
+             return try snap.save(self.gpa, self.engine.driver, self.stream, &l.seq, if (l.draft) |*d| d else null);
+         }
+diff --git a/zig/src/families/flashnext/cuda_mtp_draft.zig b/zig/src/families/flashnext/cuda_mtp_draft.zig
+index 0744b73b1..b37152ecc 100644
+--- a/zig/src/families/flashnext/cuda_mtp_draft.zig
++++ b/zig/src/families/flashnext/cuda_mtp_draft.zig
+@@ -9,6 +9,7 @@ const gdn = @import("cuda_gdn.zig");
+ const mtp = @import("cuda_mtp.zig");
+ const pages = @import("cuda_pages.zig");
+ const kv_format = @import("cuda_kv.zig");
++const mtp_stage = @import("cuda_mtp_stage.zig");
+ 
+ const dims = wt.dims;
+ const streams = wt.streams;
+@@ -85,6 +86,10 @@ pub const Draft = struct {
+     pooled: cuda.DeviceBuffer,
+     /// The cache's pages (a pool lane's: its stream's, the layer after the model's), or contiguous.
+     pg: @import("cuda_glue.zig").Pg = .{},
++    /// Engine staging buffer holding this cache's not-yet-replayed prompt rows, if any.
++    mtp_deferred: ?*mtp_stage.Buffer = null,
++    /// Main-model sequence whose deferred final-layer inputs populate this draft's prompt cache.
++    prompt_seq: ?*prompt.Seq = null,
+     /// Entries the head's cache holds (Python mtp_len), the last `drafted` of them a chain's.
+     len: usize = 0,
+     drafted: usize = 0,
+@@ -403,6 +408,8 @@ pub const Draft = struct {
+ 
+     /// Drop the head's cache (a new prompt).
+     pub fn reset(d: *Draft) void {
++        if (d.mtp_deferred) |b| b.discard(d.kc.ptr);
++        d.prompt_seq = null;
+         d.len = 0;
+         d.drafted = 0;
+         d.rows = 0;
+diff --git a/zig/src/families/flashnext/cuda_mtp_ops.zig b/zig/src/families/flashnext/cuda_mtp_ops.zig
+index 19ef850f6..7724fb871 100644
+--- a/zig/src/families/flashnext/cuda_mtp_ops.zig
++++ b/zig/src/families/flashnext/cuda_mtp_ops.zig
+@@ -8,6 +8,7 @@ const parts = @import("cuda_batch_state.zig");
+ const prompt = @import("cuda_prompt.zig");
+ const gdn = @import("cuda_gdn.zig");
+ const mtp = @import("cuda_mtp.zig");
++const mtp_stage = @import("cuda_mtp_stage.zig");
+ const plan = @import("cuda_mtp_plan.zig");
+ const roll = @import("cuda_mtp_roll.zig");
+ const pieces = @import("cuda_mtp_pieces.zig");
+@@ -134,10 +135,14 @@ pub fn Ops(comptime Tri: type) type {
+         pub fn prefillChunk(o: Self, seq: *prompt.Seq, d: *Draft, ids: []const u32, at: usize, stop: usize, marks: [parts.max_marks]parts.Mark) !void {
+             if (stop > d.cap or stop <= at or stop - at > d.rows_cap) return error.PromptTooLong;
+             if (seq.fed != at or d.len != at or d.drafted != 0 or d.pending != 0) return error.PositionMismatch;
++            d.prompt_seq = seq;
+             d.media = if (seq.media) |*m| m.view() else null;
+             const last = stop == ids.len;
+-            try o.forwardMain(seq, ids[at..stop], .{ .logits = if (last) .last else .none, .streams = d.streams.ptr, .prompt = true, .marks = marks });
++            const l47 = mtp_stage.beginChunk(o, d, last, stop - at);
++            const staged_before = o.e.mtp_deferred.layer47_n;
++            try o.forwardMain(seq, ids[at..stop], .{ .logits = if (last) .last else .none, .streams = d.streams.ptr, .prompt = true, .marks = marks, .layer47 = l47 });
+             const head_to = @min(stop, ids.len - 1);
++            if (l47.deferred) o.e.mtp_deferred.layer47_n = staged_before + (head_to - at);
+             if (head_to > at) try o.forwardPrefill(d, ids[at + 1 .. head_to + 1], d.streams.ptr);
+             if (last) d.prompt_last = d.streams.ptr + (stop - 1 - at) * wide * 2;
+         }
+@@ -145,6 +150,7 @@ pub fn Ops(comptime Tri: type) type {
+         /// The whole prompt a chunk of the engine's rows at a time, from an empty head cache.
+         pub fn prefill(o: Self, seq: *prompt.Seq, d: *Draft, ids: []const u32) !void {
+             d.reset();
++            d.prompt_seq = seq;
+             var at: usize = 0;
+             while (at < ids.len) {
+                 const stop = @min(ids.len, at + @min(o.e.chunk, d.rows_cap));
+@@ -155,14 +161,20 @@ pub fn Ops(comptime Tri: type) type {
+ 
+         /// A prompt head: scores and the last proposal row are unread; the opt-in keeps only its caches.
+         fn forwardPrefill(o: Self, d: *Draft, next: []const u32, rows: u64) !void {
+-            return o.forwardHeadImpl(d, next, rows, false, mtp.prefillLean());
++            return mtp_stage.stageHead(o, d, next, rows);
+         }
+         /// The head over `next.len` rows of streams `rows`: cache at d.len, last row in d.out, scores in d.dlogits.
+         pub fn forwardHead(o: Self, d: *Draft, next: []const u32, rows: u64, scores: bool) !void {
++            try o.flushDeferred(d);
+             return o.forwardHeadImpl(d, next, rows, scores, false);
+         }
+-
+-        fn forwardHeadImpl(o: Self, d: *Draft, next: []const u32, rows: u64, scores: bool, lean: bool) !void {
++        pub fn flushDeferred(o: Self, d: *Draft) !void {
++            return mtp_stage.flushDeferred(o, d);
++        }
++        pub fn layer47Pass(o: Self, seq: *prompt.Seq, s: *batch.Scratch, scores: u64, buffer: u64) batch.Pass(Tri) {
++            return .{ .gpa = o.e.gpa, .io = o.e.io, .stream = o.e.stream.*, .tri = o.tri, .k = &o.e.batch_k, .s = s, .m = if (seq.untaught) o.e.shipped() else o.e.model(), .seq = seq.view(scores), .hooks = .{ .logits = .none, .prompt = true, .layer47 = .{ .buffer = buffer } } };
++        }
++        pub fn forwardHeadImpl(o: Self, d: *Draft, next: []const u32, rows: u64, scores: bool, lean: bool) !void {
+             std.debug.assert(!lean or !scores);
+             const e = o.e;
+             const tri = o.tri;
+@@ -223,6 +235,7 @@ pub fn Ops(comptime Tri: type) type {
+         /// Python decode.draft: absorb the kept rows, then chain up to `count` drafts under mtp.Stop, the first kept.
+         pub fn draft(o: Self, d: *Draft, next: []const u32, rows: u64, position: u64, count: usize, sm: ?Sampling, confidence: f64, out: *Chain) !void {
+             out.n = 0;
++            try o.flushDeferred(d);
+             try o.absorb(d, next, rows, count > 0);
+             var stop: mtp.Stop = .{ .c = confidence };
+             var j: usize = 0;
+@@ -243,6 +256,7 @@ pub fn Ops(comptime Tri: type) type {
+ 
+         /// forwardHead over several drafts in one pass, a lane each: every row's ops and sums as a lone forwardHead's.
+         pub fn forwardHeadMany(o: Self, ds: []const *Draft, nexts: []const []const u32, rows: []const u64, scores: bool) !void {
++            for (ds) |d| try o.flushDeferred(d);
+             const e = o.e;
+             const n_l = ds.len;
+             if (n_l == 0) return;
+diff --git a/zig/src/families/flashnext/cuda_mtp_pieces.zig b/zig/src/families/flashnext/cuda_mtp_pieces.zig
+index 8907d812f..c45b1b955 100644
+--- a/zig/src/families/flashnext/cuda_mtp_pieces.zig
++++ b/zig/src/families/flashnext/cuda_mtp_pieces.zig
+@@ -50,7 +50,8 @@ pub fn Piece(comptime O: type, comptime P: type) type {
+             // the layer: attention over the head's own cache, its experts
+             try pp.writeback(0, m);
+             try pp.readout(hh.layer.attn_hc, 0, m);
+-            if (r.kv_only) {
++            // Nonfinal prompt pieces only need the persistent head cache; their proposal outputs are discarded.
++            if (r.kv_only or !r.last) {
+                 try pp.attnBlockCache(&hh.layer, 0);
+                 return;
+             }
+diff --git a/zig/src/families/flashnext/cuda_mtp_stage.zig b/zig/src/families/flashnext/cuda_mtp_stage.zig
+new file mode 100644
+index 000000000..bc09ef18b
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_mtp_stage.zig
+@@ -0,0 +1,188 @@
++//! Prompt rows for the MTP head, held on the engine stream until the draft cache needs them.
++const std = @import("std");
++const cuda = @import("cuda");
++const wt = @import("cuda_prompt_wt.zig");
++const mtp = @import("cuda_mtp.zig");
++const hc = @import("cuda_batch_hc.zig");
++const zs = @import("cuda_zero_slice.zig");
++
++pub const wide = wt.wide;
++pub const dims = wt.dims;
++pub const streams = wt.streams;
++pub const eps = wt.eps;
++pub const row_bytes = wide * 2;
++pub const pss_n = (wt.dims / 256) * wt.streams;
++pub const pss_bytes = pss_n * 4;
++pub const record_bytes = row_bytes + pss_bytes;
++pub const max_rows: usize = 65_536;
++
++/// Hooks for deferring layer-47 query and MLP replay until the MTP flush.
++pub const Layer47Hook = struct {
++    deferred: bool = false,
++    buffer: u64 = 0,
++    base: usize = 0,
++};
++
++pub fn pssPtr(storage: u64, row: usize) u64 {
++    return storage + max_rows * row_bytes + row * pss_bytes;
++}
++
++pub const Buffer = struct {
++    gpa: std.mem.Allocator = std.heap.page_allocator,
++    storage: ?cuda.DeviceBuffer = null,
++    ids: []u32 = &.{},
++    cap: usize = 0,
++    n: usize = 0,
++    from: usize = 0,
++    owner: ?u64 = null,
++    /// Rows whose layer-47 query and MLP work is still pending in the stream and norm-sum planes.
++    layer47_n: usize = 0,
++
++    pub fn deinit(b: *Buffer) void {
++        if (b.storage) |*s| s.free();
++        if (b.ids.len != 0) b.gpa.free(b.ids);
++        b.* = undefined;
++    }
++
++    pub fn discard(b: *Buffer, owner: u64) void {
++        if (b.owner == owner) {
++            b.owner = null;
++            b.n = 0;
++            b.layer47_n = 0;
++        }
++    }
++};
++
++/// Reserve up to 1.26 GiB for stream rows and layer-47 norm sums; on failure keep eager replay.
++pub fn reserve(gpa: std.mem.Allocator, d: *cuda.Driver) !Buffer {
++    var b: Buffer = .{ .gpa = gpa };
++    b.storage = cuda.DeviceBuffer.alloc(d, max_rows * record_bytes) catch return b;
++    b.ids = gpa.alloc(u32, max_rows) catch {
++        b.storage.?.free();
++        b.storage = null;
++        return b;
++    };
++    b.cap = max_rows;
++    return b;
++}
++
++/// Capture layer-47 inputs and fill only its KV/indexer/pool cache during a deferred prompt chunk.
++pub fn deferLayer47(self: anytype, lw: anytype, keep: anytype) !void {
++    const s = self.s;
++    const n = self.rows;
++    try self.writeback(0, n);
++    const buffer_ptr = self.hooks.layer47.buffer;
++    const base = self.hooks.layer47.base;
++    if (buffer_ptr == 0 or base + n > max_rows) return error.UnexpectedTensor;
++    try self.copy(buffer_ptr + base * wide * 2, s.h, n * wide * 2);
++    try self.copy(pssPtr(buffer_ptr, base), s.pss, n * pss_n * 4);
++    try self.readoutKeep(lw.attn_hc, 0, n, keep.attn_hc);
++    self.zero_slices = zs.usable(s.part_zero, keep.mix_branch, self.m.collective != null, lw.out.native != null);
++    try self.attnBlockCache(lw, wt.attnIndex(wt.layers_n - 1));
++    self.zero_slices = false;
++    self.deferred_layer47 = true;
++}
++
++/// Finish layer 47 after its cache-only prompt pass, restoring the saved streams and norm sums.
++pub fn replayLayer47Pass(self: anytype, lw: anytype, output_row: usize) !void {
++    const s = self.s;
++    const n = self.rows;
++    const layer = wt.layers_n - 1;
++    try self.readoutKeep(lw.attn_hc, 0, n, .{});
++    self.zero_slices = zs.usable(s.part_zero, 0, self.m.collective != null, lw.out.native != null);
++    try self.attnBlock(lw, wt.attnIndex(layer));
++    const sl = zs.slices(self.zero_slices, s.cap, n, self.out_slices);
++    self.zero_slices = false;
++    if (hc.fuses(self, lw.mlp_hc, n, .{})) {
++        try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, sl.stride, n, dims, streams, 4, 1, 1, sl.count);
++        try hc.readoutNative(self, lw.mlp_hc, 0, n);
++    } else {
++        try self.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", sl.stride, n, dims, streams, 4, 1, 1, sl.count);
++        try self.readoutKeep(lw.mlp_hc, 0, n, .{});
++    }
++    try self.moeBlock(lw);
++    try self.moeAdds(layer, .{});
++    self.pending = layer;
++    try self.writeback(0, n);
++    try self.copy(row_bytes * output_row + self.hooks.layer47.buffer, s.h, n * wide * 2);
++}
++
++/// Stage non-paged prompt-head rows into the engine's deferred buffer until flush.
++pub fn stageHead(o: anytype, d: *mtp.Draft, next: []const u32, rows: u64) !void {
++    const b = &o.e.mtp_deferred;
++    if (next.len == 0) return;
++    if (d.pg.pt != 0 or b.storage == null or b.cap == 0) return o.forwardHeadImpl(d, next, rows, false, mtp.prefillLean());
++    if (b.owner) |owner| if (owner != d.kc.ptr) return o.forwardHeadImpl(d, next, rows, false, mtp.prefillLean());
++    if (d.len + next.len > d.cap) return error.PromptTooLong;
++    if (b.n + next.len > b.cap) try flushDeferred(o, d);
++    const room = b.cap - b.n;
++    const queued = @min(next.len, room);
++    const inline_n = next.len - queued;
++    if (inline_n > 0) {
++        try o.forwardHeadImpl(d, next[0..inline_n], rows, false, mtp.prefillLean());
++        if (queued == 0) return;
++    }
++    if (b.owner == null) {
++        b.from = d.len;
++        b.owner = d.kc.ptr;
++        d.mtp_deferred = b;
++    }
++    const start = b.n;
++    const st = d.stream orelse return error.MissingStream;
++    if (b.layer47_n < start + queued) try st.d.check(st.d.api.cuMemcpyDtoDAsync_v2(b.storage.?.ptr + start * row_bytes, rows + inline_n * wide * 2, queued * row_bytes, st.handle), "cuMemcpyDtoDAsync");
++    @memcpy(b.ids[start..][0..queued], next[inline_n..]);
++    b.n += queued;
++    d.len += queued;
++}
++
++/// Replay any deferred layer-47 rows and flush all staged prompt-head rows into the draft cache.
++pub fn flushDeferred(o: anytype, d: *mtp.Draft) !void {
++    const b = &o.e.mtp_deferred;
++    if (b.owner == null or b.n == 0 or b.owner.? != d.kc.ptr) return;
++    const end = d.len;
++    const n = b.n;
++    if (b.layer47_n > 0) try replayLayer47(o, d, b);
++    b.owner = null;
++    b.n = 0;
++    b.layer47_n = 0;
++    d.len = b.from;
++    try o.forwardHeadImpl(d, b.ids[0..n], b.storage.?.ptr, false, mtp.prefillLean());
++    if (d.len != end) return error.PositionMismatch;
++}
++
++fn replayLayer47(o: anytype, d: *mtp.Draft, b: *Buffer) !void {
++    const seq = d.prompt_seq orelse return error.MissingSequence;
++    const e = o.e;
++    const n = b.layer47_n;
++    if (n == 0 or n > b.cap or b.from + n > seq.cap) return error.UnexpectedTensor;
++    const chunk_rows = @min(e.chunk, d.rows_cap);
++    const s = try e.reserve(@min(chunk_rows, n));
++    const scores = try e.reserveScores(seq.cap, s.cap);
++    var p = o.layer47Pass(seq, s, scores, b.storage.?.ptr);
++    const lw = &p.m.layers[wt.layers_n - 1];
++    var at: usize = 0;
++    while (at < n) {
++        const m = @min(chunk_rows, n - at);
++        p.rows = m;
++        p.pos0 = b.from + at;
++        try p.copy(s.h, b.storage.?.ptr + at * row_bytes, m * wide * 2);
++        try p.copy(s.pss, pssPtr(b.storage.?.ptr, at), m * pss_n * 4);
++        try p.stage(b.ids[at..][0..m]);
++        try replayLayer47Pass(&p, lw, at);
++        at += m;
++    }
++    b.layer47_n = 0;
++}
++
++/// Prepare layer-47 deferral state for a prompt chunk and return the hook for forwardMain.
++pub fn beginChunk(o: anytype, d: *mtp.Draft, last: bool, count: usize) Layer47Hook {
++    const b = &o.e.mtp_deferred;
++    const deferred = !last and d.pg.pt == 0 and o.main == null and b.storage != null and
++        (b.owner == null or b.owner.? == d.kc.ptr) and b.n + count <= b.cap;
++    if (deferred and b.owner == null) {
++        b.from = d.len;
++        b.owner = d.kc.ptr;
++        d.mtp_deferred = b;
++    }
++    return .{ .deferred = deferred, .buffer = if (deferred) b.storage.?.ptr else 0, .base = b.n };
++}
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index 82cc3ddd9..57c2c32d7 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -135,6 +135,7 @@ pub const Engine = struct {
+     widths: @import("cuda_widths.zig").Widths = @import("cuda_widths.zig").default,
+     /// The attention caches' format of every sequence this engine makes (--kv-cache); set before the first newSeq.
+     kv: kv_format.Kv = .bf16,
++    mtp_deferred: @import("cuda_mtp_stage.zig").Buffer = .{},
+ 
+     pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8) !*Engine {
+         return initRank(gpa, io, driver, stream, model_dir, 1, 0);
+@@ -150,6 +151,7 @@ pub const Engine = struct {
+         const e = try gpa.create(Engine);
+         errdefer gpa.destroy(e);
+         e.gpa = gpa;
++        e.mtp_deferred = .{ .gpa = gpa };
+         e.io = io;
+         e.driver = driver;
+         e.stream = stream;
+@@ -244,6 +246,7 @@ pub const Engine = struct {
+         e.pockets.deinit();
+         if (e.batch_s) |*bs| bs.free(e.gpa);
+         if (e.scores) |*b| b.free();
++        e.mtp_deferred.deinit();
+         e.batch_k.deinit();
+         e.ngram.deinit();
+         for (e.layers[0..e.n_layers]) |*l| l.free(e.gpa);
+@@ -434,7 +437,7 @@ pub const Engine = struct {
+             at += n;
+         }
+         if (hooks.tail) |t| try t.last(e.stream.*, s.ple_nrow);
+-        if (hooks.logits == .none) try e.complete();
++        if (hooks.logits == .none and !(hooks.prompt and hooks.streams != 0)) try e.complete();
+         seq.fed += ids.len;
+     }
+     /// A stream's window in a shared pass and the pass over several (cuda_prompt_windows.zig).
+diff --git a/zig/src/families/flashnext/cuda_snap.zig b/zig/src/families/flashnext/cuda_snap.zig
+index eaa6f20f0..f0afd3a12 100644
+--- a/zig/src/families/flashnext/cuda_snap.zig
++++ b/zig/src/families/flashnext/cuda_snap.zig
+@@ -199,6 +199,8 @@ pub fn finish(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *Snap) !v
+ 
+ /// `seq` (and the head's cache, with `d`) becomes `snap`'s state; refused before any copy when it cannot hold it.
+ pub fn restore(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *const Snap) !void {
++    // A failed restore falls back to cold prefill, so no deferred head rows may survive it.
++    if (d) |h| h.reset();
+     if (snap.at > seq.cap) return error.SequenceTooShort;
+     if (!snap.heads.eql(seq.heads)) return error.SnapShape;
+     if (snap.kv != seq.kv) return error.KvFormat;
+@@ -209,7 +211,6 @@ pub fn restore(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *const S
+     seq.history = snap.history;
+     seq.fed = snap.at;
+     if (d) |h| {
+-        h.reset();
+         h.len = snap.at;
+     }
+ }
+@@ -257,6 +258,31 @@ test "a state of the whole layer restores into no sequence of half the heads, an
+     }
+ }
+ 
++test "a refused restore clears deferred prompt-head ownership before cold prefill" {
++    var driver: cuda.Driver = undefined;
++    const stream: cuda.Stream = .{ .d = &driver, .handle = null };
++    var staged: @import("cuda_mtp_stage.zig").Buffer = .{ .gpa = std.testing.allocator, .owner = 0x1234, .n = 7 };
++    var draft: Draft = undefined;
++    draft.kc = .{ .d = &driver, .ptr = 0x1234, .len = 0, .borrowed = true };
++    draft.mtp_deferred = &staged;
++    draft.len = 7;
++    draft.drafted = 2;
++    draft.rows = 3;
++    draft.log_first = 4;
++    draft.pending = 5;
++    const kept: Snap = .{ .buf = .{ .d = &driver, .ptr = 0x100, .len = 1, .borrowed = true }, .at = 1, .history = .{ 0, 0 }, .head = false, .heads = .half };
++    var seq: prompt.Seq = .{ .heads = .full, .conv = &.{}, .state = &.{}, .kc = &.{}, .vc = &.{}, .ikc = &.{}, .pooled = &.{}, .tail = .{ .d = &driver, .ptr = 0, .len = 0 }, .history = .{ 0, 0 }, .fed = 0, .logits = &.{}, .cap = 8 };
++
++    try std.testing.expectError(error.SnapShape, restore(stream, &seq, &draft, &kept));
++    try std.testing.expectEqual(@as(?u64, null), staged.owner);
++    try std.testing.expectEqual(@as(usize, 0), staged.n);
++    try std.testing.expectEqual(@as(usize, 0), draft.len);
++    try std.testing.expectEqual(@as(usize, 0), draft.drafted);
++    try std.testing.expectEqual(@as(usize, 0), draft.rows);
++    try std.testing.expectEqual(@as(usize, 0), draft.log_first);
++    try std.testing.expectEqual(@as(usize, 0), draft.pending);
++}
++
+ test {
+     _ = @import("cuda_paging_snap_test.zig");
+ }

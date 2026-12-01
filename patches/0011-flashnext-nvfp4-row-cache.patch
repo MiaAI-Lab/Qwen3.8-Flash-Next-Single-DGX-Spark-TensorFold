@@ -1,0 +1,981 @@
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index 2c27d0563..04ea7b653 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -534,7 +534,7 @@ pub fn Pass(comptime Tri: type) type {
+             for (self.m.layers, 0..) |*lw, layer| {
+                 const keep: LayerKeep = if (self.hooks.keep) |kp| kp.layers[layer] else .{};
+                 if (layer == ple_layer) {
+-                    if (thread) |th| th.join();
++                    @import("cuda_ple_prefetch.zig").join(self.m.ngram, self.io, thread, &gather, n, pos0, self.lanes.len == 0);
+                     thread = null;
+                     if (gather.failed) |err| return err;
+                     if (Kernels.profile()) std.debug.print("batch: {d} rows' n-gram rows gathered on the host in {d:.1} ms\n", .{ n, @as(f64, @floatFromInt(gather.ns)) / 1e6 });
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index a33f78c24..adf9ee2e6 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -7,6 +7,7 @@ const weights = @import("cuda_prompt_wt.zig");
+ const mtp = @import("cuda_mtp.zig");
+ const mtp_ops = @import("cuda_mtp_ops.zig");
+ const lanes_draft = @import("cuda_lanes_draft.zig");
++const prefetch = @import("cuda_ple_prefetch.zig");
+ const snap = @import("cuda_snap.zig");
+ const ranks = @import("cuda_rank_engine.zig");
+ const Glue = @import("cuda_glue.zig").Glue;
+@@ -141,6 +142,7 @@ pub fn Namespace(comptime Tri: type) type {
+             chain: mtp.Chain = .{},
+             /// The prompt's next row while its pass runs a chunk a call; null once the prompt is in.
+             filled: ?usize = 0,
++            ahead_to: usize = 0,
+             /// Where its caches came from: the pool's lanes, or its own (the one a pool leaves beside it).
+             from: kvl.From = .none,
+             /// Its sequence's and draft's fixed-size buffers' blocks (Parts), given back when it drops.
+@@ -339,7 +341,7 @@ pub fn Namespace(comptime Tri: type) type {
+                 defer snaps.dropPrepared(self, l);
+                 const cut = snaps.cut(self, s, l, ids, at, @min(ids.len, at + rows), &marks);
+                 const last = cut.stop == ids.len;
+-                self.engine.ngram.warmAhead(ids, cut.stop, @min(ids.len, cut.stop + rows));
++                prefetch.warmNext(&self.engine.ngram, &l.ahead_to, ids, l.seq.history[0..], at, cut.stop, rows);
+                 if (l.draft) |*d| {
+                     try self.ops().prefillChunk(&l.seq, d, ids, at, cut.stop, marks);
+                 } else if (self.ranks) |r| {
+@@ -514,33 +516,7 @@ pub fn Namespace(comptime Tri: type) type {
+         /// The head absorbs the kept rows and chains the next window's drafts (Python decode.draft).
+         fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
+             const self = of(ptr);
+-            if (self.head == null) return error.NoDraftHead;
+-            defer lanes_draft.depthLog(self, requests);
+-            const rule = lanes_draft.rule(self, requests.len);
+-            // a shared round's chains: their heads in one pass a step (the drafts each would get alone)
+-            var batched: [mtp_ops.max_lanes]bool = @splat(false);
+-            if (lanes_draft.batchHeads() and requests.len > 1 and requests.len <= mtp_ops.max_lanes) try lanes_draft.batched(self, requests, &batched);
+-            for (requests, 0..) |r, ri| {
+-                if (ri < batched.len and batched[ri]) continue;
+-                if (r.lanes != null) return error.TreesNotBuilt;
+-                const l = try self.lane(r.stream);
+-                const d = if (l.draft) |*x| x else return error.NoDraftHead;
+-                // the window's kept rows: rollback is idempotent, so a later keep finds it done
+-                if (r.rows) |path| try self.ops().rollback(&l.seq, d, path.len) else {
+-                    if (d.open) try self.ops().rollback(&l.seq, d, d.rows);
+-                }
+-                if (r.position != l.seq.fed + 1) return error.PositionMismatch;
+-                // the window's rows past the cache's room cannot run: fewer drafts there
+-                const count = @min(@min(r.depth, mtp.depthFor(r.stream.sampling, self.depth, rule.greedy)), l.seq.cap - l.seq.fed - 1);
+-                if (r.rows) |path| {
+-                    for (path, 0..) |row, i| if (row != i) return error.TreesNotBuilt;
+-                    if (r.follow.len < path.len) return error.PositionMismatch;
+-                    try self.ops().draft(d, r.follow[0..path.len], d.streams.ptr, r.position, count, r.stream.sampling, lanes_draft.stopFor(self, rule, r.stream.sampling), &l.chain);
+-                } else {
+-                    const first = self.value(r.first orelse return error.NoFirstToken);
+-                    try self.ops().draft(d, &.{first}, d.prompt_last, r.position, count, r.stream.sampling, lanes_draft.stopFor(self, rule, r.stream.sampling), &l.chain);
+-                }
+-            }
++            try lanes_draft.draft(self, requests);
+         }
+ 
+         /// The held chain as host tokens: the round loop verifies them as it would copied ones.
+diff --git a/zig/src/families/flashnext/cuda_lanes_draft.zig b/zig/src/families/flashnext/cuda_lanes_draft.zig
+index c6bdd8287..50731587b 100644
+--- a/zig/src/families/flashnext/cuda_lanes_draft.zig
++++ b/zig/src/families/flashnext/cuda_lanes_draft.zig
+@@ -3,6 +3,7 @@ const std = @import("std");
+ const lanes = @import("lanes");
+ const mtp = @import("cuda_mtp.zig");
+ const mtp_ops = @import("cuda_mtp_ops.zig");
++const ple = @import("cuda_ple.zig");
+ const be = lanes.backend;
+ 
+ /// TF_FLASHNEXT_BATCH_HEADS=0 drafts a shared round's streams one at a time (the batched head gives the same drafts).
+@@ -41,6 +42,38 @@ fn wideStreams() usize {
+     return @import("sys").environment.read(usize, "TF_FLASHNEXT_GREEDY_WIDE", default_wide) catch default_wide;
+ }
+ 
++/// Roll back kept target rows and draft the next windows with optional PLE read-ahead.
++pub fn draft(self: anytype, requests: []const be.DraftRequest) !void {
++    if (self.head == null) return error.NoDraftHead;
++    defer depthLog(self, requests);
++    const rl = rule(self, requests.len);
++    var done: [mtp_ops.max_lanes]bool = @splat(false);
++    if (batchHeads() and requests.len > 1 and requests.len <= mtp_ops.max_lanes) try batched(self, requests, &done);
++    for (requests, 0..) |r, ri| {
++        if (ri < done.len and done[ri]) continue;
++        if (r.lanes != null) return error.TreesNotBuilt;
++        const l = try self.lane(r.stream);
++        const d = if (l.draft) |*x| x else return error.NoDraftHead;
++        if (r.rows) |path| try self.ops().rollback(&l.seq, d, path.len) else if (d.open) try self.ops().rollback(&l.seq, d, d.rows);
++        if (r.position != l.seq.fed + 1) return error.PositionMismatch;
++        const count = @min(@min(r.depth, mtp.depthFor(r.stream.sampling, self.depth, rl.greedy)), l.seq.cap - l.seq.fed - 1);
++        var ahead_buf = ple.Ahead.init(&self.engine.ngram);
++        var ops = self.ops();
++        ops.ahead = if (ahead_buf) |*a| a else null;
++        if (ops.ahead) |a| a.lane(0, l.seq.history[0..]);
++        if (r.rows) |path| {
++            for (path, 0..) |row, i| if (row != i) return error.TreesNotBuilt;
++            if (r.follow.len < path.len) return error.PositionMismatch;
++            if (ops.ahead) |a| if (path.len > 0) a.push(0, r.follow[path.len - 1]);
++            try ops.draft(d, r.follow[0..path.len], d.streams.ptr, r.position, count, r.stream.sampling, stopFor(self, rl, r.stream.sampling), &l.chain);
++        } else {
++            const first = self.value(r.first orelse return error.NoFirstToken);
++            if (ops.ahead) |a| a.push(0, first);
++            try ops.draft(d, &.{first}, d.prompt_last, r.position, count, r.stream.sampling, stopFor(self, rl, r.stream.sampling), &l.chain);
++        }
++    }
++}
++
+ /// Requests without trees or media drafted together: draftFn's rollbacks, one head pass a step; `done` marks them.
+ pub fn batched(self: anytype, requests: []const be.DraftRequest, done: []bool) !void {
+     const rl = rule(self, requests.len);
+@@ -55,6 +88,9 @@ pub fn batched(self: anytype, requests: []const be.DraftRequest, done: []bool) !
+     var outs: [mtp_ops.max_lanes]*mtp.Chain = undefined;
+     var which: [mtp_ops.max_lanes]usize = undefined;
+     var n: usize = 0;
++    var ahead_buf = ple.Ahead.init(&self.engine.ngram);
++    var ops = self.ops();
++    ops.ahead = if (ahead_buf) |*a| a else null;
+     for (requests, 0..) |r, ri| {
+         if (r.lanes != null) continue;
+         if (mtp.isSampled(r.stream.sampling) and !sampledHeads()) continue;
+@@ -79,6 +115,10 @@ pub fn batched(self: anytype, requests: []const be.DraftRequest, done: []bool) !
+             nexts[n] = &firsts[n];
+             rows[n] = d.prompt_last;
+         }
++        if (ops.ahead) |a| {
++            a.lane(n, l.seq.history[0..]);
++            if (nexts[n].len > 0) a.push(n, nexts[n][nexts[n].len - 1]);
++        }
+         ds[n] = d;
+         positions[n] = r.position;
+         sms[n] = r.stream.sampling;
+@@ -91,7 +131,7 @@ pub fn batched(self: anytype, requests: []const be.DraftRequest, done: []bool) !
+         // one stream: it drafts alone below (its rollback is idempotent)
+         return;
+     }
+-    try self.ops().draftMany(ds[0..n], nexts[0..n], rows[0..n], counts[0..n], positions[0..n], sms[0..n], stops[0..n], outs[0..n]);
++    try ops.draftMany(ds[0..n], nexts[0..n], rows[0..n], counts[0..n], positions[0..n], sms[0..n], stops[0..n], outs[0..n]);
+     for (which[0..n]) |ri| done[ri] = true;
+ }
+ 
+diff --git a/zig/src/families/flashnext/cuda_mtp_ops.zig b/zig/src/families/flashnext/cuda_mtp_ops.zig
+index 7724fb871..7bbead9c8 100644
+--- a/zig/src/families/flashnext/cuda_mtp_ops.zig
++++ b/zig/src/families/flashnext/cuda_mtp_ops.zig
+@@ -13,6 +13,7 @@ const plan = @import("cuda_mtp_plan.zig");
+ const roll = @import("cuda_mtp_roll.zig");
+ const pieces = @import("cuda_mtp_pieces.zig");
+ const draw = @import("cuda_mtp_draw.zig");
++const ple = @import("cuda_ple.zig");
+ const graph_tail = @import("cuda_graph_tail.zig");
+ const module = @This();
+ 
+@@ -119,6 +120,7 @@ pub fn Ops(comptime Tri: type) type {
+         tri: Tri,
+         h: *Head,
+         main: ?Main = null,
++        ahead: ?*ple.Ahead = null,
+ 
+         const Self = @This();
+ 
+@@ -237,6 +239,7 @@ pub fn Ops(comptime Tri: type) type {
+             out.n = 0;
+             try o.flushDeferred(d);
+             try o.absorb(d, next, rows, count > 0);
++            if (o.ahead) |a| a.flush();
+             var stop: mtp.Stop = .{ .c = confidence };
+             var j: usize = 0;
+             while (j < @min(count, max_chain)) : (j += 1) {
+@@ -246,12 +249,15 @@ pub fn Ops(comptime Tri: type) type {
+                 out.tokens[out.n] = got.token;
+                 out.probs[out.n] = got.prob;
+                 out.n += 1;
++                if (o.ahead) |a| a.push(0, got.token);
+                 if (!t.more) break;
+                 if (j + 1 < count) {
+                     try o.forwardHead(d, &.{got.token}, d.out.ptr, true);
++                    if (o.ahead) |a| a.flush();
+                     d.drafted += 1;
+                 }
+             }
++            if (o.ahead) |a| a.flush();
+         }
+ 
+         /// forwardHead over several drafts in one pass, a lane each: every row's ops and sums as a lone forwardHead's.
+@@ -544,6 +550,7 @@ pub fn draftMany(o: anytype, ds: []const *Draft, nexts: []const []const u32, row
+         }
+     }
+     try o.forwardHeadMany(ds, nexts, rows, true);
++    if (@hasField(@TypeOf(o), "ahead")) if (o.ahead) |a| a.flush();
+     var act: [max_lanes]usize = undefined;
+     var n_act: usize = 0;
+     for (counts, 0..) |c, i| if (c > 0) {
+@@ -579,6 +586,7 @@ pub fn draftMany(o: anytype, ds: []const *Draft, nexts: []const []const u32, row
+             out.tokens[out.n] = got.token;
+             out.probs[out.n] = got.prob;
+             out.n += 1;
++            if (@hasField(@TypeOf(o), "ahead")) if (o.ahead) |a| a.push(i, got.token);
+             if (!t.more) continue;
+             if (j + 1 < @min(counts[i], max_chain)) {
+                 step_ds[n_step] = ds[i];
+@@ -590,6 +598,7 @@ pub fn draftMany(o: anytype, ds: []const *Draft, nexts: []const []const u32, row
+                 next_act += 1;
+             }
+         }
++        if (@hasField(@TypeOf(o), "ahead")) if (o.ahead) |a| a.flush();
+         if (n_step > 0) {
+             try o.forwardHeadMany(step_ds[0..n_step], step_nexts[0..n_step], step_rows[0..n_step], true);
+             for (step_ds[0..n_step]) |d| d.drafted += 1;
+diff --git a/zig/src/families/flashnext/cuda_ple.zig b/zig/src/families/flashnext/cuda_ple.zig
+index f419deeb5..1874d4b37 100644
+--- a/zig/src/families/flashnext/cuda_ple.zig
++++ b/zig/src/families/flashnext/cuda_ple.zig
+@@ -7,6 +7,9 @@ const embed = @import("cuda_embed.zig");
+ const hc = @import("cuda_hc.zig");
+ const ple_pool = @import("cuda_ple_pool.zig");
+ const ple_reader = @import("cuda_ple_reader.zig");
++const cached = @import("cuda_ple_cached.zig");
++const prefetch = @import("cuda_ple_prefetch.zig");
++pub const Ahead = prefetch.Ahead;
+ const ple_fp8 = @import("cuda_ple_fp8.zig");
+ 
+ const golden: u64 = 0x9E3779B97F4A7C15;
+@@ -171,15 +174,19 @@ pub fn sumGroups(row: []const u16, out: []f32) void {
+ /// One mapped shard (core.safetensors.File) with a typed lookup.
+ pub const Open = struct {
+     file: core.safetensors.File,
++    path: [:0]u8,
+     io: std.Io,
+ 
+     pub fn load(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Open {
+-        return .{ .file = try core.safetensors.File.open(gpa, io, path), .io = io };
++        const owned = try gpa.allocSentinel(u8, path.len, 0);
++        errdefer gpa.free(owned);
++        @memcpy(owned, path);
++        return .{ .file = try core.safetensors.File.open(gpa, io, path), .path = owned, .io = io };
+     }
+ 
+     pub fn close(self: *Open, gpa: std.mem.Allocator) void {
+-        _ = gpa;
+         self.file.close(self.io);
++        gpa.free(self.path);
+     }
+ 
+     pub fn tensor(self: *const Open, name: []const u8, dtype: core.safetensors.DType) !Tensor {
+@@ -350,6 +357,8 @@ pub const Ngram = struct {
+     readers: [max_shards]ple_reader.Reader = undefined,
+     read_mode: ple_reader.Mode = .mmap,
+     warm_ahead: bool = false,
++    reader: ?*cached.Reader = null,
++    ahead_thread: ?std.Thread = null,
+     pool: ?*ple_pool.Pool = null, // the gather's parked workers (null: every row on the caller's thread)
+     warmer: ?std.Thread = null, // warm's read-ahead thread until joined (waitWarm, deinit)
+ 
+@@ -381,7 +390,7 @@ pub const Ngram = struct {
+         if (modelopt) {
+             const default_mode: ple_reader.Mode = if (@import("builtin").os.tag == .linux) .pread else .mmap;
+             const mode_index = @import("sys").environment.read(usize, "TF_FLASHNEXT_PLE_IO", @backingInt(default_mode)) catch return error.BadPleIoMode;
+-            g.read_mode = @fromBackingInt(@intCast(mode_index));
++            g.read_mode = if (cached.mappedOn()) .mmap else @fromBackingInt(@intCast(mode_index));
+         }
+         g.warm_ahead = try @import("sys").environment.read(bool, "TF_FLASHNEXT_WARM_AHEAD", false);
+         g.scale = switch (g.format) {
+@@ -430,16 +439,22 @@ pub const Ngram = struct {
+             }
+         }
+         g.pool = try ple_pool.Pool.create(gpa, io);
++        if (g.format == .nvfp4 and g.read_mode == .pread and cached.preadOn()) g.openReader(io) catch |err| std.log.warn("flashnext: cached PLE reader unavailable: {t}", .{err});
+         return g;
+     }
+ 
+     pub fn deinit(g: *Ngram) void {
++        if (g.ahead_thread) |th| th.join();
++        if (g.reader) |r| r.destroy();
+         g.waitWarm();
+         if (g.pool) |p| p.destroy();
+         for (g.files.items) |*o| o.close(g.gpa);
+         g.files.deinit(g.gpa);
+     }
+ 
++    pub const openReader = prefetch.open;
++    pub const aheadChunk = prefetch.chunk;
++
+     /// Values a row's embedding holds (heads x head width).
+     pub fn width(g: *const Ngram) usize {
+         return g.hash.heads * g.hash.dh;
+@@ -489,9 +504,12 @@ pub const Ngram = struct {
+             const row = out[i * dh ..][0..dh];
+             switch (g.format) {
+                 .mlx => try @import("cuda_tfq3.zig").dequantPleRow(g.bits[loc.shard], g.w[loc.shard], g.s[loc.shard], g.b[loc.shard], dh, loc.local, row),
+-                .nvfp4, .fp8 => if (g.read_mode == .pread)
+-                    try g.readers[loc.shard].read(g.gpa, loc.local, row)
+-                else if (g.format == .fp8)
++                .nvfp4, .fp8 => if (g.read_mode == .pread) {
++                    if (g.format == .nvfp4 and g.reader != null)
++                        try prefetch.fill(g, ids[i], loc.shard, row)
++                    else
++                        try g.readers[loc.shard].read(g.gpa, loc.local, row);
++                } else if (g.format == .fp8)
+                     try g.tables8[loc.shard].gather(&.{loc.local}, row)
+                 else
+                     try g.tables[loc.shard].gather(&.{loc.local}, row),
+@@ -553,43 +571,15 @@ pub const Ngram = struct {
+     }
+ };
+ 
+-test "a fresh window hashes token 7 into sixteen rows" {
+-    const h = try Hash.init(.{
+-        .vocab = 248320,
+-        .ngram = 3,
+-        .per = 8,
+-        .base = 20_000_000,
+-        .divisor = 128,
+-        .shards = 128,
+-        .seed = 1234,
+-        .eos = 248044,
+-        .ple_dim = 2560,
+-        .ple_index = 0,
+-    });
+-    try std.testing.expectEqual(@as(i64, 23703573157769), h.mult[0]);
+-    const history = [_]i64{ 248044, 248044 };
+-    var ids: [16]i64 = undefined;
+-    try lastIds(h, &history, 7, &ids);
+-    const want = [_]i64{ 2927653, 34980843, 54748278, 66612378, 97814964, 109013870, 126560393, 151352333, 167888935, 182235580, 215170017, 237467519, 247510681, 278779700, 296141806, 304994522 };
+-    try std.testing.expectEqualSlices(i64, &want, &ids);
+-    const loc = try h.locate(ids[0]);
+-    try std.testing.expectEqual(@as(usize, 1), loc.shard);
+-    try std.testing.expectEqual(@as(usize, 427641), loc.local);
+-}
+-
+ test {
+     _ = @import("cuda_ple_gather_lanes.zig");
+     _ = @import("cuda_ple_nvfp4_test.zig");
+     _ = @import("cuda_ple_pool.zig");
+     _ = @import("cuda_ple_pool_gather_test.zig");
+-}
+-
+-test {
+     _ = @import("cuda_ple_gather.zig");
+-}
+-
+-test {
+     _ = ple_reader;
+     _ = ple_fp8;
+     _ = @import("cuda_ple_ahead.zig");
++    _ = cached;
++    _ = prefetch;
+ }
+diff --git a/zig/src/families/flashnext/cuda_ple_cached.zig b/zig/src/families/flashnext/cuda_ple_cached.zig
+new file mode 100644
+index 000000000..f125b7142
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_ple_cached.zig
+@@ -0,0 +1,339 @@
++//! Raw NVFP4 PLE row cache with asynchronous direct-I/O read-ahead.
++const std = @import("std");
++const core = @import("core");
++const direct_io = core.direct_io;
++
++/// Bytes of a row's codes and scales a cache slot holds (dh / 2 + dh / 16 of a 160-wide head: 90).
++pub const max_row = 96;
++const words = max_row / 8;
++/// Set in a slot's tag while its row is being written: the row's id + 1 is the rest.
++const busy: u64 = 1 << 63;
++const batch_ring = 16;
++pub const max_workers = 128;
++/// Most ids a worker claims at once (fewer when a batch is small, so that it spreads over the workers).
++const claim_ids = 8;
++/// A reader that finds its row busy waits for it this long, then reads the row itself.
++const wait_spins = 20_000;
++
++/// Where one shard's two arrays sit: file index, and byte offsets of the codes and scales.
++pub const Shard = struct { file: u16, codes_at: u64, scales_at: u64 };
++
++/// The busy tag owns every data access; its release/acquire pair publishes the complete raw row.
++const Slot = extern struct { tag: u64, data: [words]u64 };
++
++/// Reads of the last report period (TF_FLASHNEXT_GATHER_LOG=1).
++pub const Stats = struct {
++    hits: std.atomic.Value(u64) = .init(0),
++    waited: std.atomic.Value(u64) = .init(0),
++    own_reads: std.atomic.Value(u64) = .init(0),
++    ahead_reads: std.atomic.Value(u64) = .init(0),
++    ahead_skipped: std.atomic.Value(u64) = .init(0),
++    ahead_rows: std.atomic.Value(u64) = .init(0),
++};
++
++const Batch = struct {
++    ids: []i64 = &.{},
++    grain: usize = 1,
++    claimed: std.atomic.Value(usize) = .init(0),
++    finished: std.atomic.Value(usize) = .init(0),
++    done: bool = true,
++};
++
++pub const Reader = struct {
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    files: []direct_io.File,
++    shards: []Shard,
++    /// first row of each shard, and the row count at the end
++    starts: []i64,
++    row_codes: usize,
++    row_scales: usize,
++    slots: []Slot,
++    shift: u6,
++    stats: Stats = .{},
++    // the read-ahead queue
++    mutex: std.Io.Mutex = .init,
++    batches: [batch_ring]Batch = @splat(.{}),
++    head: usize = 0,
++    tail: usize = 0,
++    go: std.atomic.Value(u32) = .init(0),
++    stopping: std.atomic.Value(bool) = .init(false),
++    threads: [max_workers]std.Thread = undefined,
++    spawned: usize = 0,
++    want_workers: usize,
++
++    /// `paths` are opened for reading; `slot_count` is a power of two. The reader owns nothing the arguments pass.
++    pub fn create(gpa: std.mem.Allocator, io: std.Io, paths: []const [:0]const u8, shards: []const Shard, starts: []const i64, row_codes: usize, row_scales: usize, slot_count: usize, n_workers: usize) !*Reader {
++        if (row_codes == 0 or row_codes + row_scales > max_row or slot_count < 2 or !std.math.isPowerOfTwo(slot_count) or shards.len + 1 != starts.len) return error.UnexpectedTensor;
++        const r = try gpa.create(Reader);
++        errdefer gpa.destroy(r);
++        const files = try gpa.alloc(direct_io.File, paths.len);
++        errdefer gpa.free(files);
++        var opened: usize = 0;
++        errdefer for (files[0..opened]) |*f| f.close();
++        for (paths, files) |p, *f| {
++            f.* = try direct_io.File.open(p);
++            opened += 1;
++        }
++        const own_shards = try gpa.dupe(Shard, shards);
++        errdefer gpa.free(own_shards);
++        const own_starts = try gpa.dupe(i64, starts);
++        errdefer gpa.free(own_starts);
++        // anonymous memory, zero until a slot is written: only the slots in use are resident
++        const mem = try std.posix.mmap(null, slot_count * @sizeOf(Slot), .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
++        // Commit the bounded cache once at load so prompt reads never pay first-touch page faults.
++        @memset(mem, 0);
++        r.* = .{
++            .gpa = gpa,
++            .io = io,
++            .files = files,
++            .shards = own_shards,
++            .starts = own_starts,
++            .row_codes = row_codes,
++            .row_scales = row_scales,
++            .slots = @as([*]Slot, @ptrCast(mem.ptr))[0..slot_count],
++            .shift = @intCast(@as(u32, 64) - std.math.log2_int(usize, slot_count)),
++            .want_workers = @min(n_workers, max_workers),
++        };
++        _ = r.startWorkers();
++        return r;
++    }
++
++    /// Stops the workers and releases the files and the cache.
++    pub fn destroy(r: *Reader) void {
++        r.stopping.store(true, .release);
++        _ = r.go.fetchAdd(1, .release);
++        r.io.futexWake(u32, &r.go.raw, std.math.maxInt(u32));
++        for (r.threads[0..r.spawned]) |th| th.join();
++        for (&r.batches) |*b| if (!b.done) r.gpa.free(b.ids);
++        for (r.files) |*f| f.close();
++        std.posix.munmap(@as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(r.slots.ptr)))[0 .. r.slots.len * @sizeOf(Slot)]);
++        r.gpa.free(r.files);
++        r.gpa.free(r.shards);
++        r.gpa.free(r.starts);
++        r.gpa.destroy(r);
++    }
++
++    fn slotOf(r: *const Reader, id: u64) *Slot {
++        return &r.slots[(id *% 0x9E3779B97F4A7C15) >> r.shift];
++    }
++
++    fn locate(r: *const Reader, id: i64) ?struct { shard: usize, local: u64 } {
++        const n = r.shards.len;
++        if (id < 0 or id >= r.starts[n]) return null;
++        var lo: usize = 0;
++        var hi = n;
++        while (lo + 1 < hi) {
++            const mid = (lo + hi) / 2;
++            if (r.starts[mid] <= id) lo = mid else hi = mid;
++        }
++        return .{ .shard = lo, .local = @intCast(id - r.starts[lo]) };
++    }
++
++    /// The row's codes then scales from the file, ahead of nothing: two positional reads.
++    fn readRaw(r: *const Reader, shard: usize, local: u64, out: *[max_row]u8) !void {
++        var buf: [2 * direct_io.alignment]u8 align(direct_io.alignment) = undefined;
++        @memset(out, 0);
++        const s = r.shards[shard];
++        const f = r.files[s.file];
++        const codes = f.read(&buf, s.codes_at + local * r.row_codes, r.row_codes) catch |err| return if (err == error.EndOfFile) error.PleShortRead else err;
++        @memcpy(out[0..r.row_codes], codes);
++        const scales = f.read(&buf, s.scales_at + local * r.row_scales, r.row_scales) catch |err| return if (err == error.EndOfFile) error.PleShortRead else err;
++        @memcpy(out[r.row_codes..][0..r.row_scales], scales);
++    }
++
++    fn store(slot: *Slot, raw: *const [max_row]u8) void {
++        @memcpy(std.mem.asBytes(&slot.data), raw);
++    }
++
++    fn load(slot: *const Slot, raw: *[max_row]u8) void {
++        @memcpy(raw, std.mem.asBytes(&slot.data));
++    }
++
++    /// Row `id`'s codes and scales, from the cache or the file.
++    pub fn get(r: *Reader, id: i64, out: *[max_row]u8) !void {
++        const loc = r.locate(id) orelse return error.UnexpectedTensor;
++        const want: u64 = @as(u64, @intCast(id)) + 1;
++        const slot = r.slotOf(want);
++        var spins: u32 = 0;
++        var waited = false;
++        while (true) {
++            const t = @atomicLoad(u64, &slot.tag, .acquire);
++            if (t == want) {
++                // Claim a cache hit too: a tag can return to want after two colliding writers (ABA).
++                if (@cmpxchgStrong(u64, &slot.tag, want, want | busy, .acq_rel, .monotonic) != null) continue;
++                load(slot, out);
++                @atomicStore(u64, &slot.tag, want, .release);
++                _ = r.stats.hits.fetchAdd(1, .monotonic);
++                if (waited) _ = r.stats.waited.fetchAdd(1, .monotonic);
++                return;
++            }
++            if (t == (want | busy) and spins < wait_spins) {
++                spins += 1;
++                waited = true;
++                if (spins % 64 == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
++                continue;
++            }
++            if (t & busy == 0 and @cmpxchgStrong(u64, &slot.tag, t, want | busy, .acq_rel, .monotonic) == null) {
++                r.readRaw(loc.shard, loc.local, out) catch |err| {
++                    @atomicStore(u64, &slot.tag, 0, .release);
++                    return err;
++                };
++                store(slot, out);
++                @atomicStore(u64, &slot.tag, want, .release);
++                _ = r.stats.own_reads.fetchAdd(1, .monotonic);
++                return;
++            }
++            // the slot is another row's in the middle of a write: read without keeping the row
++            try r.readRaw(loc.shard, loc.local, out);
++            _ = r.stats.own_reads.fetchAdd(1, .monotonic);
++            return;
++        }
++    }
++
++    /// Reads row `id` into the cache unless it is there or under way.
++    fn fetch(r: *Reader, id: i64) void {
++        const loc = r.locate(id) orelse return;
++        const want: u64 = @as(u64, @intCast(id)) + 1;
++        const slot = r.slotOf(want);
++        const t = @atomicLoad(u64, &slot.tag, .acquire);
++        if (t == want or t == (want | busy) or t & busy != 0 or @cmpxchgStrong(u64, &slot.tag, t, want | busy, .acq_rel, .monotonic) != null) {
++            _ = r.stats.ahead_skipped.fetchAdd(1, .monotonic);
++            return;
++        }
++        var raw: [max_row]u8 = @splat(0);
++        r.readRaw(loc.shard, loc.local, &raw) catch {
++            @atomicStore(u64, &slot.tag, 0, .release);
++            return;
++        };
++        store(slot, &raw);
++        @atomicStore(u64, &slot.tag, want, .release);
++        _ = r.stats.ahead_reads.fetchAdd(1, .monotonic);
++    }
++
++    /// Copies global row ids into the read-ahead queue; a full queue drops the hint.
++    pub fn prefetch(r: *Reader, ids: []const i64) void {
++        if (ids.len == 0 or r.want_workers == 0) return;
++        const own = r.gpa.dupe(i64, ids) catch return;
++        r.mutex.lockUncancelable(r.io);
++        if (r.tail - r.head == batch_ring or r.startWorkers() == 0) {
++            r.mutex.unlock(r.io);
++            r.gpa.free(own);
++            return;
++        }
++        const b = &r.batches[r.tail % batch_ring];
++        b.ids = own;
++        b.grain = std.math.clamp((ids.len + r.want_workers - 1) / r.want_workers, 1, claim_ids);
++        b.claimed.store(0, .monotonic);
++        b.finished.store(0, .monotonic);
++        b.done = false;
++        r.tail += 1;
++        const wake = @min(r.spawned, (ids.len + b.grain - 1) / b.grain);
++        r.mutex.unlock(r.io);
++        _ = r.stats.ahead_rows.fetchAdd(ids.len, .monotonic);
++        _ = r.go.fetchAdd(1, .release);
++        r.io.futexWake(u32, &r.go.raw, @intCast(wake));
++    }
++
++    /// Workers up to the wanted count (the mutex held); how many there are.
++    fn startWorkers(r: *Reader) usize {
++        while (r.spawned < r.want_workers) {
++            r.threads[r.spawned] = std.Thread.spawn(.{}, work, .{r}) catch break;
++            r.spawned += 1;
++        }
++        return r.spawned;
++    }
++
++    /// A slice of the newest batch with unclaimed ids (null: none), and its batch.
++    fn claim(r: *Reader) ?struct { ids: []const i64, batch: *Batch } {
++        r.mutex.lockUncancelable(r.io);
++        defer r.mutex.unlock(r.io);
++        // Newer drafts need their few rows sooner than a prompt chunk needs its many rows.
++        var i = r.tail;
++        while (i > r.head) {
++            i -= 1;
++            const b = &r.batches[i % batch_ring];
++            const at = b.claimed.load(.monotonic);
++            if (at >= b.ids.len) continue;
++            const n = @min(b.grain, b.ids.len - at);
++            b.claimed.store(at + n, .monotonic);
++            return .{ .ids = b.ids[at..][0..n], .batch = b };
++        }
++        return null;
++    }
++
++    fn finish(r: *Reader, b: *Batch, n: usize) void {
++        // the length before the count: the last finisher frees the ids
++        const len = b.ids.len;
++        if (b.finished.fetchAdd(n, .acq_rel) + n != len) return;
++        r.mutex.lockUncancelable(r.io);
++        defer r.mutex.unlock(r.io);
++        r.gpa.free(b.ids);
++        b.ids = &.{};
++        b.done = true;
++        while (r.head < r.tail and r.batches[r.head % batch_ring].done) r.head += 1;
++    }
++
++    fn work(r: *Reader) void {
++        while (true) {
++            const seen = r.go.load(.acquire);
++            if (r.stopping.load(.acquire)) return;
++            if (r.claim()) |c| {
++                for (c.ids) |id| r.fetch(id);
++                r.finish(c.batch, c.ids.len);
++                continue;
++            }
++            r.io.futexWaitUncancelable(u32, &r.go.raw, seen);
++        }
++    }
++
++    /// Returns once every asked-for row has been read (tests, and a clean stop).
++    pub fn drain(r: *Reader) void {
++        while (true) {
++            r.mutex.lockUncancelable(r.io);
++            const idle = r.head == r.tail;
++            r.mutex.unlock(r.io);
++            if (idle) return;
++            std.Thread.yield() catch {};
++        }
++    }
++
++    /// Takes the counters since the last call.
++    pub fn take(r: *Reader) struct { hits: u64, waited: u64, own: u64, ahead: u64, skipped: u64, rows: u64 } {
++        return .{
++            .hits = r.stats.hits.swap(0, .monotonic),
++            .waited = r.stats.waited.swap(0, .monotonic),
++            .own = r.stats.own_reads.swap(0, .monotonic),
++            .ahead = r.stats.ahead_reads.swap(0, .monotonic),
++            .skipped = r.stats.ahead_skipped.swap(0, .monotonic),
++            .rows = r.stats.ahead_rows.swap(0, .monotonic),
++        };
++    }
++};
++
++/// TF_FLASHNEXT_GATHER_READ=pread (or unset) enables the direct-I/O NVFP4 row cache.
++pub fn preadOn() bool {
++    return (@import("sys").environment.read(u8, "TF_FLASHNEXT_GATHER_READ", 0) catch 0) == 0;
++}
++
++/// TF_FLASHNEXT_GATHER_CACHE_MIB sizes the raw row cache (default 256 MiB; only used slots are resident).
++pub fn cacheSlots() usize {
++    const mib = @import("sys").environment.read(usize, "TF_FLASHNEXT_GATHER_CACHE_MIB", 256) catch 256;
++    const bytes = std.math.mul(usize, mib, 1 << 20) catch (256 << 20);
++    return @max(2, std.math.floorPowerOfTwo(usize, @max(@sizeOf(Slot), bytes) / @sizeOf(Slot)));
++}
++
++/// TF_FLASHNEXT_GATHER_THREADS: read-ahead threads (default 128, at most 128; 0 leaves reads to the gather).
++pub fn workers() usize {
++    return @import("sys").environment.read(usize, "TF_FLASHNEXT_GATHER_THREADS", 128) catch 128;
++}
++
++/// TF_FLASHNEXT_DRAFT_AHEAD=1 (default) reads a drafted token's rows while the head drafts the next.
++pub fn draftAhead() bool {
++    return @import("sys").environment.read(bool, "TF_FLASHNEXT_DRAFT_AHEAD", true) catch true;
++}
++
++/// TF_FLASHNEXT_GATHER_READ=mmap explicitly selects mapped rows instead of positional reads.
++pub fn mappedOn() bool {
++    return (@import("sys").environment.read(u8, "TF_FLASHNEXT_GATHER_READ", 0) catch 0) == 1;
++}
+diff --git a/zig/src/families/flashnext/cuda_ple_nvfp4_test.zig b/zig/src/families/flashnext/cuda_ple_nvfp4_test.zig
+index 92efda971..28d543650 100644
+--- a/zig/src/families/flashnext/cuda_ple_nvfp4_test.zig
++++ b/zig/src/families/flashnext/cuda_ple_nvfp4_test.zig
+@@ -166,9 +166,43 @@ test "PLE positional reads: mapped bytes, pool callers and short reads preserve
+     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&want_xs), std.mem.sliceAsBytes(&got_xs));
+     try std.testing.expectEqualSlices(i64, &first, &second);
+     const before = second;
++    if (g.reader) |rd| {
++        for (rd.slots) |*slot| slot.tag = 0;
++        for (rd.shards) |*sh| sh.codes_at = 1 << 60;
++        @memset(&got, 0xbeef);
++        try std.testing.expectError(error.PleShortRead, g.rows(&second, &tokens, &got, &got_xs));
++        try std.testing.expectEqualSlices(i64, &before, &second);
++        for (got) |v| try std.testing.expectEqual(@as(u16, 0xbeef), v);
++        rd.destroy();
++        g.reader = null;
++    }
+     for (g.readers[0..g.hash.shards]) |*reader| reader.codes_at = 1 << 60;
+     @memset(&got, 0xbeef);
+     try std.testing.expectError(error.PleShortRead, g.rows(&second, &tokens, &got, &got_xs));
+     try std.testing.expectEqualSlices(i64, &before, &second);
+     for (got) |v| try std.testing.expectEqual(@as(u16, 0xbeef), v);
+ }
++
++test "a fresh window hashes token 7 into sixteen rows" {
++    const h = try ple.Hash.init(.{
++        .vocab = 248320,
++        .ngram = 3,
++        .per = 8,
++        .base = 20_000_000,
++        .divisor = 128,
++        .shards = 128,
++        .seed = 1234,
++        .eos = 248044,
++        .ple_dim = 2560,
++        .ple_index = 0,
++    });
++    try std.testing.expectEqual(@as(i64, 23703573157769), h.mult[0]);
++    const history = [_]i64{ 248044, 248044 };
++    var ids: [16]i64 = undefined;
++    try ple.lastIds(h, &history, 7, &ids);
++    const want = [_]i64{ 2927653, 34980843, 54748278, 66612378, 97814964, 109013870, 126560393, 151352333, 167888935, 182235580, 215170017, 237467519, 247510681, 278779700, 296141806, 304994522 };
++    try std.testing.expectEqualSlices(i64, &want, &ids);
++    const loc = try h.locate(ids[0]);
++    try std.testing.expectEqual(@as(usize, 1), loc.shard);
++    try std.testing.expectEqual(@as(usize, 427641), loc.local);
++}
+diff --git a/zig/src/families/flashnext/cuda_ple_prefetch.zig b/zig/src/families/flashnext/cuda_ple_prefetch.zig
+new file mode 100644
+index 000000000..eb1e4bd23
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_ple_prefetch.zig
+@@ -0,0 +1,167 @@
++//! Cached positional PLE gathers and background prompt/draft read-ahead.
++const std = @import("std");
++const core = @import("core");
++const ple = @import("cuda_ple.zig");
++const reader_mod = @import("cuda_ple_cached.zig");
++const Ngram = ple.Ngram;
++const max_n = ple.max_n;
++const max_heads = ple.max_heads;
++const max_shards = 128;
++const lastIds = ple.lastIds;
++
++/// The positional reader over the shards' files: where each shard's codes and scales sit in them.
++pub fn open(g: *Ngram, io: std.Io) !void {
++    const dh = g.hash.dh;
++    var paths: [max_shards][:0]const u8 = undefined;
++    var shards: [max_shards]reader_mod.Shard = undefined;
++    if (g.reader != null or g.format != .nvfp4 or g.files.items.len > paths.len or dh % 16 != 0) return error.UnexpectedTensor;
++    for (g.files.items, 0..) |o, i| paths[i] = o.path;
++    for (g.tables[0..g.hash.shards], 0..) |t, s| {
++        const at = @intFromPtr(t.codes.ptr);
++        const fi = for (g.files.items, 0..) |o, i| {
++            const base = @intFromPtr(o.file.map.memory.ptr);
++            if (at >= base and at < base + o.file.map.memory.len) break i;
++        } else return error.UnexpectedTensor;
++        const base = @intFromPtr(g.files.items[fi].file.map.memory.ptr);
++        const scales_at = @intFromPtr(t.scales.ptr);
++        if (scales_at < base or scales_at + t.scales.len > base + g.files.items[fi].file.map.memory.len) return error.UnexpectedTensor;
++        shards[s] = .{ .file = @intCast(fi), .codes_at = at - base, .scales_at = scales_at - base };
++    }
++    g.reader = try reader_mod.Reader.create(g.gpa, io, paths[0..g.files.items.len], shards[0..g.hash.shards], g.hash.starts[0 .. g.hash.shards + 1], dh / 2, dh / 16, reader_mod.cacheSlots(), reader_mod.workers());
++}
++
++/// Reads a copied prompt chunk's rows into the reader cache in the background.
++pub fn chunk(g: *Ngram, history: []const i64, tokens: []const u32) void {
++    const rd = g.reader orelse return;
++    if (rd.want_workers == 0 or history.len != g.hash.n - 1 or tokens.len == 0) return;
++    if (g.ahead_thread) |th| th.join();
++    g.ahead_thread = null;
++    const job = g.gpa.create(AheadJob) catch return;
++    job.* = .{ .g = g, .tokens = g.gpa.dupe(u32, tokens) catch {
++        g.gpa.destroy(job);
++        return;
++    }, .hist = undefined };
++    @memcpy(job.hist[0..history.len], history);
++    g.ahead_thread = std.Thread.spawn(.{}, AheadJob.run, .{job}) catch {
++        g.gpa.free(job.tokens);
++        g.gpa.destroy(job);
++        return;
++    };
++}
++
++const AheadJob = struct {
++    g: *Ngram,
++    tokens: []u32,
++    hist: [max_n]i64,
++
++    fn run(job: *AheadJob) void {
++        const g = job.g;
++        defer {
++            g.gpa.free(job.tokens);
++            g.gpa.destroy(job);
++        }
++        const heads = g.hash.heads;
++        const ids = g.gpa.alloc(i64, job.tokens.len * heads) catch return;
++        defer g.gpa.free(ids);
++        const hist = job.hist[0 .. g.hash.n - 1];
++        for (job.tokens, 0..) |token, t| {
++            lastIds(g.hash, hist, token, ids[t * heads ..][0..heads]) catch return;
++            for (0..hist.len - 1) |i| hist[i] = hist[i + 1];
++            hist[hist.len - 1] = token;
++        }
++        g.reader.?.prefetch(ids);
++    }
++};
++
++/// A decode round's drafted tokens as the head picks them: their rows are read while the head drafts the next ones.
++pub const Ahead = struct {
++    const max_lanes = 64;
++    g: *const Ngram,
++    hist: [max_lanes][max_n]i64 = undefined,
++    initialized: [max_lanes]bool = @splat(false),
++    ids: [max_lanes * max_heads]i64 = undefined,
++    n: usize = 0,
++
++    /// Null unless TF_FLASHNEXT_DRAFT_AHEAD=1 and the table is read by positional reads.
++    pub fn init(g: *const Ngram) ?Ahead {
++        const rd = g.reader orelse return null;
++        if (!reader_mod.draftAhead() or rd.want_workers == 0) return null;
++        return .{ .g = g };
++    }
++
++    /// Lane `k`'s history (the n - 1 ids before its next token).
++    pub fn lane(a: *Ahead, k: usize, history: []const i64) void {
++        if (k >= max_lanes) return;
++        a.initialized[k] = history.len == a.g.hash.n - 1;
++        if (a.initialized[k]) @memcpy(a.hist[k][0..history.len], history);
++    }
++
++    /// Lane `k`'s next token: its row ids join the batch `flush` sends.
++    pub fn push(a: *Ahead, k: usize, token: u32) void {
++        const heads = a.g.hash.heads;
++        if (k >= max_lanes or !a.initialized[k]) return;
++        if (a.n + heads > a.ids.len) a.flush();
++        const hist = a.hist[k][0 .. a.g.hash.n - 1];
++        lastIds(a.g.hash, hist, token, a.ids[a.n..][0..heads]) catch return;
++        a.n += heads;
++        for (0..hist.len - 1) |i| hist[i] = hist[i + 1];
++        hist[hist.len - 1] = token;
++    }
++
++    /// Asks the reader's threads for the rows pushed since the last flush.
++    pub fn flush(a: *Ahead) void {
++        if (a.n > 0) a.g.reader.?.prefetch(a.ids[0..a.n]);
++        a.n = 0;
++    }
++};
++
++/// Dequantize a row from the positional row cache, propagating short-read or I/O errors.
++pub fn fill(g: *const Ngram, id: i64, shard: usize, row: []u16) !void {
++    var raw: [reader_mod.max_row]u8 = undefined;
++    try g.reader.?.get(id, &raw);
++    const t = g.tables[shard];
++    const rc = t.width / 2;
++    const one: core.nvfp4_rows.Table = .{ .codes = raw[0..rc], .scales = raw[rc..][0 .. t.width / 16], .rows = 1, .width = t.width, .global = t.global };
++    try one.gather(&.{0}, row);
++}
++
++/// Read the current and next chunk ahead, owning their tokens and retaining the sequence history.
++pub fn warmNext(g: *Ngram, ahead_to: *usize, ids: []const u32, history: []const i64, at: usize, stop: usize, rows: usize) void {
++    if (!g.warm_ahead) return;
++    if (g.reader == null) return g.warmAhead(ids, stop, @min(ids.len, stop + rows));
++    const n1 = g.hash.n - 1;
++    if (n1 != history.len) return;
++    const to = @min(ids.len, stop + rows);
++    const from = @max(ahead_to.*, at);
++    if (from >= to) return;
++    var hist: [max_n]i64 = undefined;
++    if (from == at) {
++        @memcpy(hist[0..n1], history);
++    } else {
++        if (from < n1) return;
++        for (0..n1) |k| hist[k] = ids[from - n1 + k];
++    }
++    chunk(g, hist[0..n1], ids[from..to]);
++    ahead_to.* = to;
++}
++
++var shared_gathers: usize = 0;
++
++/// TF_FLASHNEXT_GATHER_LOG=1 reports prompt gathers and the cache counters of every hundred shared gathers.
++pub fn join(g: *const Ngram, io: std.Io, thread: ?std.Thread, gather: anytype, n: usize, pos: usize, prompt: bool) void {
++    const on = @import("sys").environment.read(bool, "TF_FLASHNEXT_GATHER_LOG", false) catch false;
++    const t0 = if (on) std.Io.Clock.awake.now(io).toNanoseconds() else 0;
++    if (thread) |th| th.join();
++    if (!on or thread == null) return;
++    if (prompt) {
++        const wait = std.Io.Clock.awake.now(io).toNanoseconds() - t0;
++        std.debug.print("gather: prompt chunk of {d} rows at {d}: gather {d:.2} ms, join wait {d:.2} ms\n", .{ n, pos, @as(f64, @floatFromInt(gather.ns)) / 1e6, @as(f64, @floatFromInt(wait)) / 1e6 });
++    } else {
++        shared_gathers += 1;
++        if (shared_gathers % 100 != 0) return;
++    }
++    if (g.reader) |rd| {
++        const q = rd.take();
++        std.debug.print("gather rows: {d} cache hits ({d} after a wait), {d} own reads, {d} read ahead ({d} skipped) of {d} asked\n", .{ q.hits, q.waited, q.own, q.ahead, q.skipped, q.rows });
++    }
++}
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 6e361c48a..1a4654a2f 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -328,6 +328,11 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_PROMPT_EXPERT_FAST", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_WARM_AHEAD", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_TABLE_WARM", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
++    .{ .name = "TF_FLASHNEXT_GATHER_LOG", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (log cache hit and read counts at prompt gather)" },
++    .{ .name = "TF_FLASHNEXT_GATHER_READ", .scope = .flashnext, .kind = .word, .words = &.{ "pread", "mmap" }, .forms = "pread or mmap for NVFP4 PLE rows (unset enables the row cache)" },
++    .{ .name = "TF_FLASHNEXT_GATHER_THREADS", .scope = .flashnext, .kind = .size, .forms = "whole background PLE reader count, 0 to 128 (default 128)" },
++    .{ .name = "TF_FLASHNEXT_GATHER_CACHE_MIB", .scope = .flashnext, .kind = .size, .forms = "whole raw row cache size in MiB (default 256)" },
++    .{ .name = "TF_FLASHNEXT_DRAFT_AHEAD", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1 when the NVFP4 row cache is active)" },
+     .{ .name = "TF_FLASHNEXT_GATHER_EARLY", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1: one pooled n-gram gather a shared pass; default 0)" },
+     .{ .name = "TF_FLASHNEXT_PROFILE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_VERIFY_HOST_LOGITS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+diff --git a/zig/src/platform/environment_flashnext_test.zig b/zig/src/platform/environment_flashnext_test.zig
+index 8959d5119..7b1c4b00d 100644
+--- a/zig/src/platform/environment_flashnext_test.zig
++++ b/zig/src/platform/environment_flashnext_test.zig
+@@ -33,13 +33,13 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
+     try t.expect(std.mem.endsWith(u8, why.?, e.rule(name).forms));
+ }
+ 
+-test "Flash Next strict env: the table holds all 48 settings: 32 switches, 10 integers, 1 real, 5 structured" {
++test "Flash Next strict env: the table holds all 53 settings: 34 switches, 12 integers, 1 real, 6 structured" {
+     var counts: [4]usize = @splat(0);
+     for (e.rules) |r| if (r.scope == .flashnext) {
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_FLASHNEXT_") or std.mem.eql(u8, r.name, "TENSORFOLD_CHECKPOINT_SHA256"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 32, 10, 1, 5 }, counts);
++    try t.expectEqual([4]usize{ 34, 12, 1, 6 }, counts);
+ }
+ 
+ test "Flash Next strict env: unset reads the caller default and every row keeps its blank contract" {
+@@ -190,3 +190,13 @@ test "Flash Next strict env: the scope refuses only its own settings" {
+         try t.expectError(error.InvalidEnvironment, e.checkScope(.flashnext, fx));
+     }
+ }
++
++test "Flash Next strict env: TF_FLASHNEXT_GATHER_READ takes pread or mmap and refuses the rest" {
++    const name = "TF_FLASHNEXT_GATHER_READ";
++    try check(name, "pread", true);
++    try check(name, "mmap", true);
++    try t.expectEqual(@as(u8, 0), try e.value(u8, name, "pread", 1));
++    try t.expectEqual(@as(u8, 1), try e.value(u8, name, "mmap", 0));
++    try t.expectEqual(@as(u8, 0), try e.value(u8, name, null, 0));
++    for ([_][]const u8{ "direct", "0", "1", "PREAD" }) |raw| try check(name, raw, false);
++}

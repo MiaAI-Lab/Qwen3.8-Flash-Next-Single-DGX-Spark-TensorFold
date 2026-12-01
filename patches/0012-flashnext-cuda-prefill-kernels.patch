@@ -1,0 +1,404 @@
+diff --git a/zig/kernels/cuda/experts.cu b/zig/kernels/cuda/experts.cu
+index e76f6c84c..1670fd9bf 100644
+--- a/zig/kernels/cuda/experts.cu
++++ b/zig/kernels/cuda/experts.cu
+@@ -294,13 +294,34 @@ __global__ void __launch_bounds__(PLAN_THREADS)
+     plan_offsets(int nblk, int E, int T, int* __restrict__ hist, int* __restrict__ items, int* __restrict__ counts) {
+   const int tid = threadIdx.x;
+   int c = 0;
+-  if (tid < E)
+-    for (int b = 0; b < nblk; ++b) {
++  if (tid < E) {
++    int b = 0;
++#pragma unroll
++    for (; b + 7 < nblk; b += 8) {
++      int* h0 = hist + (size_t)(b + 0) * E + tid;
++      int v0 = *h0; *h0 = c; c += v0;
++      int* h1 = hist + (size_t)(b + 1) * E + tid;
++      int v1 = *h1; *h1 = c; c += v1;
++      int* h2 = hist + (size_t)(b + 2) * E + tid;
++      int v2 = *h2; *h2 = c; c += v2;
++      int* h3 = hist + (size_t)(b + 3) * E + tid;
++      int v3 = *h3; *h3 = c; c += v3;
++      int* h4 = hist + (size_t)(b + 4) * E + tid;
++      int v4 = *h4; *h4 = c; c += v4;
++      int* h5 = hist + (size_t)(b + 5) * E + tid;
++      int v5 = *h5; *h5 = c; c += v5;
++      int* h6 = hist + (size_t)(b + 6) * E + tid;
++      int v6 = *h6; *h6 = c; c += v6;
++      int* h7 = hist + (size_t)(b + 7) * E + tid;
++      int v7 = *h7; *h7 = c; c += v7;
++    }
++    for (; b < nblk; ++b) {
+       int* h = hist + (size_t)b * E + tid;
+       const int v = *h;
+       *h = c;
+       c += v;
+     }
++  }
+   const int off = place_items(c, E, T, items, counts);
+   if (tid < E)
+     for (int b = 0; b < nblk; ++b) hist[(size_t)b * E + tid] += off;
+diff --git a/zig/kernels/cuda/flashnext_hcn.cu b/zig/kernels/cuda/flashnext_hcn.cu
+index 70c2be9a0..3c0cb1615 100644
+--- a/zig/kernels/cuda/flashnext_hcn.cu
++++ b/zig/kernels/cuda/flashnext_hcn.cu
+@@ -3,10 +3,10 @@
+ 
+ #define HCN_DOWN(NAME, MT)                                                                                                 \
+     extern "C" __global__ void __launch_bounds__(hcn::DN_THREADS) NAME(                                                   \
+-        const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS, const float* __restrict__ SCALE,              \
++        const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS, const float* __restrict__ RINV, const float* __restrict__ SCALE, \
+         const uint2* __restrict__ W, float* __restrict__ PART, int M, int N, int K, int SK, int D, int NC, int SS,        \
+         float eps) {                                                                                                       \
+-        hcn::down_body<MT, 3>(H, PSS, SCALE, W, PART, M, N, K, SK, D, NC, SS, eps);                                       \
++        hcn::down_body<MT, 3>(H, PSS, RINV, SCALE, W, PART, M, N, K, SK, D, NC, SS, eps);                                  \
+     }
+ 
+ HCN_DOWN(fn_hcn_down2, 2)
+@@ -14,8 +14,8 @@ HCN_DOWN(fn_hcn_down3, 3)
+ HCN_DOWN(fn_hcn_down4, 4)
+ 
+ extern "C" __global__ void __launch_bounds__(256) fn_hcn_up3(const __nv_bfloat16* __restrict__ ACT, const uint2* __restrict__ W,
+-                                                             const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS,
++                                                             const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS, const float* __restrict__ RINV,
+                                                              const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ MIXED,
+                                                              float* __restrict__ XSM, int M, int D, int NC, float eps) {
+-    hcn::upmix_body<3, 5>(ACT, W, H, PSS, SCALE, MIXED, XSM, M, D, NC, eps);
++    hcn::upmix_body<3, 5>(ACT, W, H, PSS, RINV, SCALE, MIXED, XSM, M, D, NC, eps);
+ }
+diff --git a/zig/kernels/cuda/flashnext_hcn.cuh b/zig/kernels/cuda/flashnext_hcn.cuh
+index 6f432c49c..782774753 100644
+--- a/zig/kernels/cuda/flashnext_hcn.cuh
++++ b/zig/kernels/cuda/flashnext_hcn.cuh
+@@ -35,7 +35,7 @@ struct DnShape {
+ 
+ // RZ rounds the normed rows toward zero: the kernel contract's planted control, never an engine kernel
+ template <int MT, int STAGES, bool RZ = false>
+-__device__ __forceinline__ void down_body(const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS,
++__device__ __forceinline__ void down_body(const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS, const float* __restrict__ RINV,
+                                           const float* __restrict__ SCALE, const uint2* __restrict__ W,
+                                           float* __restrict__ PART, int M, int N, int K, int SK, int D, int NC, int SS,
+                                           float eps) {
+@@ -48,7 +48,7 @@ __device__ __forceinline__ void down_body(const __nv_bfloat16* __restrict__ H, c
+     const int ct = blockIdx.x & 1, m0 = (blockIdx.x >> 1) * BM;
+ 
+     for (int i = tid; i < BM * SS; i += DN_THREADS)
+-        rinv_s[(i / SS) * DN_SS + i % SS] = rinv_of(PSS, min(m0 + i / SS, M - 1), i % SS, NC, SS, D, eps);
++        rinv_s[(i / SS) * DN_SS + i % SS] = RINV[static_cast<size_t>(min(m0 + i / SS, M - 1)) * SS + i % SS];
+ 
+     const uint2* wp[3];
+     bool valid[3];
+@@ -191,7 +191,7 @@ struct UpShape {
+ // RAW gates the up rows before their bf16 rounding: the kernel contract's planted control, never an engine kernel
+ template <int MT, int KG, bool RAW = false>
+ __device__ __forceinline__ void upmix_body(const __nv_bfloat16* __restrict__ ACT, const uint2* __restrict__ W,
+-                                           const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS,
++                                           const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS, const float* __restrict__ RINV,
+                                            const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ MIXED,
+                                            float* __restrict__ XSM, int M, int D, int NC, float eps) {
+     using S = UpShape<MT, KG>;
+@@ -231,7 +231,7 @@ __device__ __forceinline__ void upmix_body(const __nv_bfloat16* __restrict__ ACT
+               H + static_cast<size_t>(row) * (SS * D) + s * D + d0 + q * 8, m0 + r < M);
+     }
+     commit();
+-    for (int i = tid; i < BM * SS; i += 256) rinv_s[i] = rinv_of(PSS, min(m0 + i / SS, M - 1), i % SS, NC, SS, D, eps);
++    for (int i = tid; i < BM * SS; i += 256) rinv_s[i] = RINV[static_cast<size_t>(min(m0 + i / SS, M - 1)) * SS + i % SS];
+     wait<0>();
+     __syncthreads();
+ 
+diff --git a/zig/kernels/cuda/nvfp4_experts_tile.cu b/zig/kernels/cuda/nvfp4_experts_tile.cu
+index 13bb5715a..15f0ac732 100644
+--- a/zig/kernels/cuda/nvfp4_experts_tile.cu
++++ b/zig/kernels/cuda/nvfp4_experts_tile.cu
+@@ -68,11 +68,24 @@ __device__ __forceinline__ void scompute_fast(float (&acc)[M][RT][NTW][4], const
+ 
+ template <int M, int RT>
+ __device__ __forceinline__ void scompute(float (&acc)[M][RT][NTW][4], const WStage<M>& st, const char* xs, int lane) {
+-  uint4 xf[RT][2];
++  uint32_t xf[RT][2][4];
+ #pragma unroll
+-  for (int r = 0; r < RT; ++r)
++  for (int r = 0; r < RT; ++r) {
+ #pragma unroll
+-    for (int h = 0; h < 2; ++h) xf[r][h] = *reinterpret_cast<const uint4*>(xs + (r * XBYTES_PER_TILE) + (h * 32 + lane) * 16);
++    for (int h = 0; h < 2; ++h) {
++      const int row0 = 16 * r + (lane >> 2);
++      const int row1 = row0 + 8;
++      const int unit = h * 4 + (lane & 3);
++      const int chunk = (unit >> 1) ^ ((row0 >> 1) & 3);
++      const int off = chunk * 16 + (unit & 1) * 8;
++      const uint2 xa = *reinterpret_cast<const uint2*>(xs + row0 * 64 + off);
++      const uint2 xb = *reinterpret_cast<const uint2*>(xs + row1 * 64 + off);
++      xf[r][h][0] = xa.x;
++      xf[r][h][1] = xb.x;
++      xf[r][h][2] = xa.y;
++      xf[r][h][3] = xb.y;
++    }
++  }
+   constexpr int NF = M * 2 * NTW;
+   float pp[2][RT][4];
+   float sc[2][2];
+@@ -87,7 +100,7 @@ __device__ __forceinline__ void scompute(float (&acc)[M][RT][NTW][4], const WSta
+       sc[f & 1][0] = e4m3f((sw >> sh) & 0xFFu);
+       sc[f & 1][1] = e4m3f((sw >> (sh + 8)) & 0xFFu);
+ #pragma unroll
+-      for (int r = 0; r < RT; ++r) mma0(pp[f & 1][r], xf[r][h].x, xf[r][h].y, xf[r][h].z, xf[r][h].w, b0, b1);
++      for (int r = 0; r < RT; ++r) mma0(pp[f & 1][r], xf[r][h][0], xf[r][h][1], xf[r][h][2], xf[r][h][3], b0, b1);
+     }
+     if (f > 0) {
+       const int g = f - 1, m = g / (2 * NTW), j = g % NTW;
+@@ -108,25 +121,24 @@ __device__ __forceinline__ void qchunk(char* smem, const __nv_bfloat16* __restri
+                                        const uint4* blk, bool active, const float* __restrict__ scale, int e, int KG,
+                                        const int* __restrict__ members, int first, int cnt, int r0, void* out, int N,
+                                        int cb, float limit, int tid, int lane, int gq, int t, int wp) {
+-  constexpr int NT = WARPS * 32, CP = (RT * 256 + NT - 1) / NT;
++  constexpr int NT = WARPS * 32, CP = (RT * 64 + NT - 1) / NT;
+   constexpr int WSLAB = M * BLOCK4 * 16, XBYTES = 4 * XBYTES_PER_TILE, STRIDE = XBYTES + WARPS * WSLAB;
+   const __nv_bfloat16* csrc[CP];
+   int cdst[CP];
+   bool cok[CP];
+ #pragma unroll
+   for (int i = 0; i < CP; ++i) {
+-    const int idx = tid + i * NT, rr = idx >> 4, w = idx & 15;
+-    cok[i] = idx < RT * 256 && r0 + rr < cnt;
++    const int idx = tid + i * NT, rr = idx >> 2, c = idx & 3;
++    cok[i] = idx < RT * 64 && r0 + rr < cnt;
+     const int pr = cok[i] ? __ldg(members + first + r0 + rr) : 0;
+-    csrc[i] = X + (size_t)(slots ? pr / slots : pr) * x_stride + 2 * w;
+-    const int lane2 = (rr & 7) * 4 + ((w & 7) >> 1);
+-    cdst[i] = (rr >> 4) * XBYTES_PER_TILE + ((w >> 3) * 32 + lane2) * 16 + ((w & 1) * 2 + ((rr >> 3) & 1)) * 4;
++    csrc[i] = X + (size_t)(slots ? pr / slots : pr) * x_stride;
++    cdst[i] = rr * 64 + (c ^ ((rr >> 1) & 3)) * 16;
+   }
+   auto stage = [&](int g, int slot) {
+     char* base = smem + slot * STRIDE;
+ #pragma unroll
+     for (int i = 0; i < CP; ++i)
+-      if (cok[i]) cp4(base + cdst[i], csrc[i] + g * 32);
++      if (cok[i]) cp16(base + cdst[i], csrc[i] + g * 32 + ((tid + i * NT) & 3) * 8);
+     if (active) {
+       const uint4* src = blk + (size_t)g * (M * BLOCK4);
+       char* dst = base + XBYTES + wp * WSLAB;
+diff --git a/zig/kernels/cuda/qmmf.cu b/zig/kernels/cuda/qmmf.cu
+index 008bb371d..5dec5ff2c 100644
+--- a/zig/kernels/cuda/qmmf.cu
++++ b/zig/kernels/cuda/qmmf.cu
+@@ -165,6 +165,7 @@ template __global__ void qmmf_kernel<MXFP8, 32, 64, 1, 4, 4, false, true, false>
+ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, false, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, false, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
++template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 2, false, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ 
+ // The instances the Zig launchers load by name (the Python host instantiates these through its launch switch).
+ template __global__ void qmmf_kernel<FP8G, 16, 64, 1, 4, 4, false, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+@@ -223,6 +224,7 @@ template __global__ void qmmf_kernel<MXFP8, 32, 64, 1, 4, 4, true, true, false>(
+ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, true, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, true, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 4, true, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
++template __global__ void qmmf_kernel<MXFP8, 64, 64, 1, 4, 2, true, false, true>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<FP8G, 16, 64, 1, 4, 4, true, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<FP8G, 16, 64, 1, 4, 4, true, true, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+ template __global__ void qmmf_kernel<FP8G, 32, 64, 1, 4, 4, true, false, false>(const __nv_bfloat16* __restrict__, const unsigned char* __restrict__, const uint8_t* __restrict__, float, void* __restrict__, float* __restrict__, int, int, int, int, int, int, int);
+diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
+index 4160ad29d..6f715b0a7 100644
+--- a/zig/src/cuda/qmmf.zig
++++ b/zig/src/cuda/qmmf.zig
+@@ -27,6 +27,14 @@ fn modeIndex(mode: Mode) usize {
+ 
+ /// The dynamic shared bytes of a BM-row tile (qmmf.cu Tile<MODE, BM, 64, 1, 4, 4>::SMEM).
+ pub fn sharedBytes(mode: Mode, bm: u32) u32 {
++    return sharedBytesForStages(mode, bm, 4);
++}
++
++fn fusedSharedBytes(mode: Mode, bm: u32) u32 {
++    return sharedBytesForStages(mode, bm, if (mode == .mxfp8) 2 else 4);
++}
++
++fn sharedBytesForStages(mode: Mode, bm: u32, stages: u32) u32 {
+     const w: u32 = switch (mode) {
+         .fp4 => bn * group / 2,
+         .fp8, .mxfp8, .fp8g => bn * group,
+@@ -35,7 +43,7 @@ pub fn sharedBytes(mode: Mode, bm: u32) u32 {
+     const s: u32 = if (mode == .fp4 or mode == .fp8g) bn * 4 else if (mode == .mxfp8) bn * 2 else 0;
+     const stage = (bm * group * 2 + w + s + 127) / 128 * 128;
+     const partials = (bm / 16) * 2 * 4 * threads * 4;
+-    return @max(4 * stage, partials);
++    return @max(stages * stage, partials);
+ }
+ 
+ /// K slices for an (n, k) weight, from the shape alone so a row's bits never depend on the row count (qmm.split_k).
+@@ -97,11 +105,12 @@ fn symbol(
+     comptime cluster: bool,
+     comptime fused: bool,
+     comptime wide: bool,
++    comptime stages: u32,
+ ) [:0]const u8 {
+-    const name = "_ZN7tf_qmmf11qmmf_kernelILi{d}ELi{d}ELi64ELi1ELi4ELi4ELb{d}ELb{d}ELb{d}" ++
++    const name = "_ZN7tf_qmmf11qmmf_kernelILi{d}ELi{d}ELi64ELi1ELi4ELi{d}ELb{d}ELb{d}ELb{d}" ++
+         "EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii";
+     const flags = .{ @intFromBool(wide), @intFromBool(cluster), @intFromBool(fused) };
+-    return std.fmt.comptimePrint(name, .{ @backingInt(mode), bm, flags[0], flags[1], flags[2] });
++    return std.fmt.comptimePrint(name, .{ @backingInt(mode), bm, stages, flags[0], flags[1], flags[2] });
+ }
+ 
+ /// The 16-row tile at 32 columns a block (MXFP8 and BF16): plain, then with a cluster.
+@@ -146,12 +155,13 @@ pub const Out = enum { bf16, f32 };
+ fn loadTiles(mod: Module, comptime mode: Mode, comptime wide: bool) ![7]Function {
+     var set: [7]Function = undefined;
+     inline for (row_tiles, 0..) |bm, ti| inline for (.{ false, true }, 0..) |cl, ci| {
+-        const f = try mod.function(symbol(mode, bm, cl, false, wide));
++        const f = try mod.function(symbol(mode, bm, cl, false, wide, 4));
+         try f.allowDynamicShared(sharedBytes(mode, bm));
+         set[ti * 2 + ci] = f;
+     };
+-    set[6] = try mod.function(symbol(mode, 64, false, true, wide));
+-    try set[6].allowDynamicShared(sharedBytes(mode, 64));
++    const stages: u32 = if (mode == .mxfp8) 2 else 4;
++    set[6] = try mod.function(symbol(mode, 64, false, true, wide, stages));
++    try set[6].allowDynamicShared(fusedSharedBytes(mode, 64));
+     return set;
+ }
+ 
+@@ -239,7 +249,7 @@ pub const Lane = struct {
+             try f.allowDynamicShared(sharedBytes(.mxfp8, 64));
+         }
+         inline for (.{ Mode.mxfp8, Mode.bf16 }, 0..) |mode, mi| inline for (.{ false, true }, 0..) |wide, oi| inline for (.{ 16, 32 }, 0..) |bm, bi| {
+-            const f = try mod.function(symbol(mode, bm, false, true, wide));
++            const f = try mod.function(symbol(mode, bm, false, true, wide, 4));
+             try f.allowDynamicShared(sharedBytes(mode, bm));
+             l.fuse_s[mi][oi][bi] = f;
+         };
+@@ -402,7 +412,7 @@ pub const Lane = struct {
+         try launch_.launch(f, .{
+             .grid = .{ .x = @intCast(rows_t * ((w.n + cols - 1) / cols)), .y = 1, .z = if (p.fused or fs) 1 else p.sk },
+             .block = .{ .x = if (prompt) 256 else threads, .y = 1, .z = 1 },
+-            .shared = if (k32) prompt_k32_shared else if (prompt) prompt_shared else if (half) halfShared(w.mode) else sharedBytes(w.mode, p.bm),
++            .shared = if (k32) prompt_k32_shared else if (prompt) prompt_shared else if (half) halfShared(w.mode) else if (p.fused) fusedSharedBytes(w.mode, p.bm) else sharedBytes(w.mode, p.bm),
+             .cluster = if (p.cluster and !fs) .{ .x = 1, .y = 1, .z = p.sk } else null,
+             .pdl = l.pdl and !prompt, // the prompt entries do not wait
+         }, s, &args);
+@@ -463,6 +473,7 @@ test "tile shared bytes, slices and row tiles as the Python host picks them" {
+     try std.testing.expectEqual(@as(u32, 25088), sharedBytes(.mxfp8, 16));
+     try std.testing.expectEqual(@as(u32, 33280), sharedBytes(.mxfp8, 32));
+     try std.testing.expectEqual(@as(u32, 49664), sharedBytes(.mxfp8, 64));
++    try std.testing.expectEqual(@as(u32, 24832), fusedSharedBytes(.mxfp8, 64));
+     try std.testing.expectEqual(@as(u32, 17408), sharedBytes(.fp4, 16));
+     try std.testing.expectEqual(@as(u32, 25600), sharedBytes(.fp4, 32));
+     try std.testing.expectEqual(@as(u32, 41984), sharedBytes(.fp4, 64));
+@@ -492,11 +503,12 @@ test "the relaxed MXFP8 prompt tile's two stages fit two blocks in an SM" {
+ }
+ 
+ test "instance names are qmmf.cu's" {
+-    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi4ELi64ELi64ELi1ELi4ELi4ELb1ELb0ELb1EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.bf16, 64, false, true, true));
+-    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi2ELi16ELi64ELi1ELi4ELi4ELb0ELb1ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.mxfp8, 16, true, false, false));
+-    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi3ELi16ELi64ELi1ELi4ELi4ELb0ELb1ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.fp8g, 16, true, false, false));
+-    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi0ELi64ELi64ELi1ELi4ELi4ELb0ELb0ELb1EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.fp4, 64, false, true, false));
+-    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi0ELi32ELi64ELi1ELi4ELi4ELb1ELb1ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.fp4, 32, true, false, true));
++    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi4ELi64ELi64ELi1ELi4ELi4ELb1ELb0ELb1EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.bf16, 64, false, true, true, 4));
++    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi2ELi16ELi64ELi1ELi4ELi4ELb0ELb1ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.mxfp8, 16, true, false, false, 4));
++    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi3ELi16ELi64ELi1ELi4ELi4ELb0ELb1ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.fp8g, 16, true, false, false, 4));
++    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi0ELi64ELi64ELi1ELi4ELi4ELb0ELb0ELb1EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.fp4, 64, false, true, false, 4));
++    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi0ELi32ELi64ELi1ELi4ELi4ELb1ELb1ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.fp4, 32, true, false, true, 4));
++    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi2ELi64ELi64ELi1ELi4ELi2ELb1ELb0ELb1EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.mxfp8, 64, false, true, true, 2));
+ }
+ 
+ test "large BF16 tiles preserve pinned slices and leave decode and other formats unchanged" {
+@@ -658,24 +670,6 @@ test "a dependent lane launches its decode tile and reduce dependent, its prompt
+     try std.testing.expectEqual(@as(usize, 3), Seen.plain);
+ }
+ 
+-test "a cut weight pinned to the whole weight's K slices plans as the whole one at every row count" {
+-    const whole: Weight = .{ .mode = .bf16, .codes = 0, .scales = 0, .n = 16480, .k = 2560, .npad = 16512 };
+-    var cut = whole;
+-    cut.n = 8240;
+-    cut.npad = 8320;
+-    try std.testing.expectEqual(@as(u32, 1), splitK(whole.n, whole.k));
+-    try std.testing.expectEqual(@as(u32, 2), splitK(cut.n, cut.k)); // unpinned, the half would sum two slices
+-    const kept = try pinned(cut, splitK(whole.n, whole.k));
+-    for ([_]usize{ 1, 16, 64, 1536 }) |m| for ([_]bool{ false, true }) |cl| {
+-        try std.testing.expectEqual(plan(m, whole.n, whole.k, cl), planFor(m, kept, cl));
+-        try std.testing.expectEqual(plan(m, cut.n, cut.k, cl), planFor(m, cut, cl));
+-    };
+-    try std.testing.expect(planFor(1536, cut, false).sk != planFor(1536, kept, false).sk);
+-    try std.testing.expectEqual(splitK(whole.n, whole.k), slices(kept)); // what the BF16 prompt tile folds, too
+-    try std.testing.expectEqual(splitK(cut.n, cut.k), slices(cut));
+-    try std.testing.expectEqual(@as(u32, 4), (try pinned(cut, 4)).sk); // 40 groups: 10 a slice
+-    for ([_]u32{ 0, 3, 8, 16 }) |bad| try std.testing.expectError(error.BadSplit, pinned(cut, bad)); // 8: 5 a slice
+-}
+ test {
+     _ = @import("qmmf_many.zig");
+ }
+diff --git a/zig/src/cuda/qmmf_many.zig b/zig/src/cuda/qmmf_many.zig
+index e317e58ea..1998f8d9a 100644
+--- a/zig/src/cuda/qmmf_many.zig
++++ b/zig/src/cuda/qmmf_many.zig
+@@ -163,3 +163,22 @@ test "qmmf many: compatible members launch once and incompatible members call ma
+     try std.testing.expectEqual(@as(usize, 2), Mock.calls);
+     try std.testing.expectEqual(@as(usize, 0), Mock.grouped);
+ }
++
++test "a cut weight pinned to the whole weight's K slices plans as the whole one at every row count" {
++    const whole: q.Weight = .{ .mode = .bf16, .codes = 0, .scales = 0, .n = 16480, .k = 2560, .npad = 16512 };
++    var cut = whole;
++    cut.n = 8240;
++    cut.npad = 8320;
++    try std.testing.expectEqual(@as(u32, 1), q.splitK(whole.n, whole.k));
++    try std.testing.expectEqual(@as(u32, 2), q.splitK(cut.n, cut.k)); // unpinned, the half would sum two slices
++    const kept = try q.pinned(cut, q.splitK(whole.n, whole.k));
++    for ([_]usize{ 1, 16, 64, 1536 }) |m| for ([_]bool{ false, true }) |cl| {
++        try std.testing.expectEqual(q.plan(m, whole.n, whole.k, cl), q.planFor(m, kept, cl));
++        try std.testing.expectEqual(q.plan(m, cut.n, cut.k, cl), q.planFor(m, cut, cl));
++    };
++    try std.testing.expect(q.planFor(1536, cut, false).sk != q.planFor(1536, kept, false).sk);
++    try std.testing.expectEqual(q.splitK(whole.n, whole.k), q.slices(kept));
++    try std.testing.expectEqual(q.splitK(cut.n, cut.k), q.slices(cut));
++    try std.testing.expectEqual(@as(u32, 4), (try q.pinned(cut, 4)).sk);
++    for ([_]u32{ 0, 3, 8, 16 }) |bad| try std.testing.expectError(error.BadSplit, q.pinned(cut, bad));
++}
+diff --git a/zig/src/families/flashnext/cuda_tiles.zig b/zig/src/families/flashnext/cuda_tiles.zig
+index 3cd199958..3e4de84c2 100644
+--- a/zig/src/families/flashnext/cuda_tiles.zig
++++ b/zig/src/families/flashnext/cuda_tiles.zig
+@@ -118,19 +118,19 @@ pub fn pickDown(n: usize, sms: usize) usize {
+ }
+ 
+ /// The fused down over rows [0, n) on `f`, a tile of 16 * mt rows: the streams normed on chip, times the BF16 down.
+-pub fn fusedDown(f: cuda.Function, mt: usize, stream: cuda.Stream, h: u64, pss: u64, scale: u64, down: cuda.qmmf.Weight, part: u64, n: usize, e: f32) !void {
++pub fn fusedDown(f: cuda.Function, mt: usize, stream: cuda.Stream, h: u64, pss: u64, rinv: u64, scale: u64, down: cuda.qmmf.Weight, part: u64, n: usize, e: f32) !void {
+     var a: cuda.Args = .{};
+-    for ([_]u64{ h, pss, scale, down.codes, part }) |v| a.add(v);
++    for ([_]u64{ h, pss, rinv, scale, down.codes, part }) |v| a.add(v);
+     for ([_]usize{ n, down.n, down.k, cuda.qmmf.slices(down), dims, dims / 256, streams }) |v| a.add(cint(v));
+     a.add(e);
+     try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(cdiv(n, 16 * mt) * 2) }, .block = .{ .x = 224 }, .shared = tk.hcnDownSmem(mt) }, stream, &a);
+ }
+ 
+ /// The fused up+mix over rows [0, n) on `f`: act times the BF16 up, gated onto the streams normed on chip, mixed.
+-pub fn fusedUpMix(f: cuda.Function, stream: cuda.Stream, act: u64, up: cuda.qmmf.Weight, h: u64, pss: u64, scale: u64, mixed: u64, xsm: u64, n: usize, e: f32) !void {
++pub fn fusedUpMix(f: cuda.Function, stream: cuda.Stream, act: u64, up: cuda.qmmf.Weight, h: u64, pss: u64, rinv: u64, scale: u64, mixed: u64, xsm: u64, n: usize, e: f32) !void {
+     const mt = tk.hcn_up_mt;
+     var b: cuda.Args = .{};
+-    for ([_]u64{ act, up.codes, h, pss, scale, mixed, xsm }) |v| b.add(v);
++    for ([_]u64{ act, up.codes, h, pss, rinv, scale, mixed, xsm }) |v| b.add(v);
+     for ([_]usize{ n, dims, dims / 256 }) |v| b.add(cint(v));
+     b.add(e);
+     try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(cdiv(n, 16 * mt) * (dims / 32)) }, .block = .{ .x = 256 }, .shared = tk.hcnUpSmem(mt) }, stream, &b);
+@@ -143,13 +143,15 @@ pub fn readoutFused(tri: anytype, k: *const Kernels, stream: cuda.Stream, s: *Sc
+     if (n * hc_w.n_down * 4 > s.hc_part_bytes) return error.UnexpectedTensor; // one slice within hc_part (hcPartRows)
+     const h = s.h + r0 * wide * 2;
+     const pss = s.pss + r0 * pss_n * 4;
++    const rinv = s.rinv + r0 * streams * 4;
+     const act = s.act + r0 * low * 2;
+     const xs_act = s.xs_act + r0 * (low / 32) * 4;
+     const inj = if (hc_w.has_inj == 1) s.inj + r0 * streams * 2 else act;
+     const di = pickDown(n, k.tiles.sms);
+-    try fusedDown(k.tiles.hcn_down[di], tk.hcn_down_mt[di], stream, h, pss, hc_w.scale.ptr, down, s.hc_part, n, eps);
++    try tri.hcRinv(pss, rinv, eps, n, dims, dims / 256, streams);
++    try fusedDown(k.tiles.hcn_down[di], tk.hcn_down_mt[di], stream, h, pss, rinv, hc_w.scale.ptr, down, s.hc_part, n, eps);
+     try tri.hcReduceAct(s.hc_part, act, xs_act, inj, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);
+-    try fusedUpMix(k.tiles.hcn_up, stream, act, up, h, pss, hc_w.scale.ptr, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, n, eps);
++    try fusedUpMix(k.tiles.hcn_up, stream, act, up, h, pss, rinv, hc_w.scale.ptr, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, n, eps);
+ }
+ 
+ test "fused read-out: the down tile is the one whose waves over 48 SMs cost least" {

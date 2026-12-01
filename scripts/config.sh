@@ -125,7 +125,7 @@ PARALLEL="${PARALLEL:-5}"
 export TF_FLASHNEXT_CHUNK="${TF_FLASHNEXT_CHUNK:-3072}"
 # Solo prompt chunk when no other stream is decoding (3,072 remains the chunk while another stream decodes): 4,096 fits 4k prompts in a single
 # pass and amortizes routed-expert weight reads for +0.53 GiB scratch (leaving ~27.2 GiB for 5 full 262k fp8 windows + ~2.8 GiB prompt cache).
-export TF_FLASHNEXT_CHUNK_SOLO="${TF_FLASHNEXT_CHUNK_SOLO:-4096}"
+export TF_FLASHNEXT_CHUNK_SOLO="${TF_FLASHNEXT_CHUNK_SOLO:-12288}"
 # MTP: up to this many drafts a round (the engine's default is 6; drafts are checked, so replies match serial decoding).
 export TF_FLASHNEXT_DRAFTS="${TF_FLASHNEXT_DRAFTS:-6}"
 # TensorFold (since v1.2.7) carries most of what patches 0004 and 0006 to 0017 of the v1.1.4 series did; these are its settings for them. None of them
