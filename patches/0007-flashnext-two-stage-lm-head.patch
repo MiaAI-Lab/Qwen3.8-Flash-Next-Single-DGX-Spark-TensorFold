@@ -1,6 +1,6 @@
 diff --git a/zig/kernels/cuda/flashnext_head2.cuh b/zig/kernels/cuda/flashnext_head2.cuh
 new file mode 100644
-index 0000000..4e701d9
+index 00000000..4e701d9b
 --- /dev/null
 +++ b/zig/kernels/cuda/flashnext_head2.cuh
 @@ -0,0 +1,293 @@
@@ -298,20 +298,20 @@ index 0000000..4e701d9
 +    stats[5] = top;
 +}
 diff --git a/zig/kernels/cuda/flashnext_mtp.cu b/zig/kernels/cuda/flashnext_mtp.cu
-index f90fcd1..29d9b53 100644
+index 010e1b45..8df7b4b4 100644
 --- a/zig/kernels/cuda/flashnext_mtp.cu
 +++ b/zig/kernels/cuda/flashnext_mtp.cu
-@@ -161,3 +161,5 @@ extern "C" __global__ void __launch_bounds__(1024) fn_row_topk(const __nv_bfloat
-         }
-     }
+@@ -224,3 +224,5 @@ extern "C" __global__ void __launch_bounds__(1024) fn_row_topk(const __nv_bfloat
+     __syncthreads();
+     if (t == 0 && row_bad) oc[0] = -1;
  }
 +
 +#include "flashnext_head2.cuh"
 diff --git a/zig/src/families/flashnext/cuda_batch_head.zig b/zig/src/families/flashnext/cuda_batch_head.zig
-index a20a788..32ca671 100644
+index 56cdd840..7d70dcff 100644
 --- a/zig/src/families/flashnext/cuda_batch_head.zig
 +++ b/zig/src/families/flashnext/cuda_batch_head.zig
-@@ -32,7 +32,7 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
+@@ -31,7 +31,7 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
              }
              try self.readoutKeep(self.m.mixer, 0, n, mixer_keep);
              const out = if (self.hooks.logits_out != 0) self.hooks.logits_out else return error.UnexpectedTensor;
@@ -320,7 +320,7 @@ index a20a788..32ca671 100644
              row0 = 0;
              for (self.lanes) |l| {
                  try self.copy(l.logits, out + row0 * vocab * 2, l.rows * vocab * 2);
-@@ -75,6 +75,15 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
+@@ -74,6 +74,15 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
      }
  }
  
@@ -337,19 +337,19 @@ index a20a788..32ca671 100644
  pub fn projectHead(self: anytype, out: u64, n: usize) !void {
      const s = self.s;
 diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
-index 3c06ccc..d5fe646 100644
+index 9183d245..6d917f04 100644
 --- a/zig/src/families/flashnext/cuda_batch_state.zig
 +++ b/zig/src/families/flashnext/cuda_batch_state.zig
-@@ -152,6 +152,8 @@ pub const Hooks = struct {
-     host_logits: bool = true,
-     /// Prompt cache marks inside this pass (TF_FLASHNEXT_KEEP_INPASS): each one's states go to its kept state's buffer.
+@@ -155,6 +155,8 @@ pub const Hooks = struct {
      marks: [max_marks]Mark = .{ .{}, .{} },
+     /// TF_FLASHNEXT_GRAPH_TAIL: a lone verify's copies and row best around the pass, in its graph when it has one.
+     tail: ?*const @import("cuda_graph_tail.zig").Tail = null,
 +    /// `.all` rows drawn greedily (1) or from a top_k <= 64 (k) take the two-stage head (cuda_head2.zig); 0: the full head.
 +    head_k: u8 = 0,
  };
  
  /// Rows a layer's pending-row log holds, and the pending count past which a chain stores its state in place.
-@@ -550,6 +552,8 @@ pub const Model = struct {
+@@ -555,6 +557,8 @@ pub const Model = struct {
      layers: []const Layer,
      mixer: HcW,
      head: Q4,
@@ -358,9 +358,21 @@ index 3c06ccc..d5fe646 100644
      ngram: *const ple.Ngram,
      /// The engine's own adds to the MoE outputs: a taught folder's pockets (null: none).
      pocket: ?MoeAdd = null,
+diff --git a/zig/src/families/flashnext/cuda_draw_batch.zig b/zig/src/families/flashnext/cuda_draw_batch.zig
+index 7b7a778c..a9b61da3 100644
+--- a/zig/src/families/flashnext/cuda_draw_batch.zig
++++ b/zig/src/families/flashnext/cuda_draw_batch.zig
+@@ -69,6 +69,7 @@ pub fn drawsMany(h: *const mtp.Head, st: cuda.Stream, a: std.mem.Allocator, scor
+         if (greedy) try h.best(st, scores, vocab, vocab, rows, b.device.ptr);
+         if (k != 0) try h.topk(st, scores, vocab, vocab, rows, k, b.device.ptr + vals_at, b.device.ptr + cols_at);
+         try st.synchronize();
++        if (@import("cuda_head2.zig").current) |h2| h2.report(st);
+         try cuda.memory.download(st.d, b.device.ptr, b.host);
+     }
+     var row0: usize = 0;
 diff --git a/zig/src/families/flashnext/cuda_head2.zig b/zig/src/families/flashnext/cuda_head2.zig
 new file mode 100644
-index 0000000..dd34062
+index 00000000..dd340628
 --- /dev/null
 +++ b/zig/src/families/flashnext/cuda_head2.zig
 @@ -0,0 +1,329 @@
@@ -694,7 +706,7 @@ index 0000000..dd34062
 +    try std.testing.expect(c[0] > 0 and c[0] < 1);
 +}
 diff --git a/zig/src/families/flashnext/cuda_lanes_verify.zig b/zig/src/families/flashnext/cuda_lanes_verify.zig
-index e6f2554..d6e80b1 100644
+index baeaf4aa..d660a27e 100644
 --- a/zig/src/families/flashnext/cuda_lanes_verify.zig
 +++ b/zig/src/families/flashnext/cuda_lanes_verify.zig
 @@ -3,6 +3,7 @@ const lanes = @import("lanes");
@@ -705,31 +717,16 @@ index e6f2554..d6e80b1 100644
  
  /// Windows a shared pass takes at most (a round's streams).
  const round_streams = 32;
-@@ -25,16 +26,39 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
+@@ -25,6 +26,8 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
              idss[n] = row_ids[drafted[at + n]][0..w.rows()];
              rows += w.rows();
          }
 +        // each window's draws decide its head: greedy 1, a top_k <= 64 draw k, whole rows (masks, wider draws) 0
 +        for (drafted[at..][0..n], ds[0..n]) |wi, d| d.head_k = headK(wins[wi]);
          if (n == 1 or cap <= 1) {
-             for (seqs[0..n], ds[0..n], idss[0..n]) |q, d, ids| try self.ops().verify(q, d, ids);
-         } else if (self.ranks) |r| {
-             try r.verifyMany(@TypeOf(self.tri()), self.tri(), seqs[0..n], ds[0..n], idss[0..n], self.logits.ptr);
-         } else try self.ops().verifyMany(seqs[0..n], ds[0..n], idss[0..n], self.logits.ptr);
--        for (drafted[at..][0..n], ds[0..n]) |wi, d| try self.ops().draws(d, wins[wi].stream.sampling, wins[wi].masks, out[wi].sampled[0..wins[wi].rows()]);
-+        if (comptime @hasDecl(@TypeOf(self.ops()), "drawsMany")) {
-+            // one synchronize for the group's draws
-+            var sms: [round_streams]?mtp.Sampling = undefined;
-+            var masks: [round_streams][]const u32 = undefined;
-+            var outs: [round_streams][]u32 = undefined;
-+            for (drafted[at..][0..n], 0..) |wi, i| {
-+                sms[i] = wins[wi].stream.sampling;
-+                masks[i] = wins[wi].masks;
-+                outs[i] = out[wi].sampled[0..wins[wi].rows()];
-+            }
-+            try self.ops().drawsMany(ds[0..n], sms[0..n], masks[0..n], outs[0..n]);
-+        } else for (drafted[at..][0..n], ds[0..n]) |wi, d| try self.ops().draws(d, wins[wi].stream.sampling, wins[wi].masks, out[wi].sampled[0..wins[wi].rows()]);
-         at += n;
+             // TF_FLASHNEXT_GRAPH_TAIL: draws' own condition for its row best, known before the pass
+             for (drafted[at..][0..n], ds[0..n]) |wi, d| d.best_ahead = @import("cuda_mtp_draw.zig").bestFirst(wins[wi].stream.sampling, wins[wi].masks);
+@@ -47,6 +50,16 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
      }
  }
  
@@ -747,10 +744,10 @@ index e6f2554..d6e80b1 100644
      _ = @import("cuda_lanes_verify_test.zig");
  }
 diff --git a/zig/src/families/flashnext/cuda_launch.zig b/zig/src/families/flashnext/cuda_launch.zig
-index cda03dd..652917a 100644
+index 9bfb8e28..efad103a 100644
 --- a/zig/src/families/flashnext/cuda_launch.zig
 +++ b/zig/src/families/flashnext/cuda_launch.zig
-@@ -504,6 +504,7 @@ test {
+@@ -518,6 +518,7 @@ test {
      _ = row_path;
      _ = @import("cuda_mtp_check.zig");
      _ = @import("cuda_draft_affine.zig");
@@ -759,10 +756,10 @@ index cda03dd..652917a 100644
      _ = @import("cuda_heads.zig");
      _ = @import("cuda_batch_kernels.zig");
 diff --git a/zig/src/families/flashnext/cuda_mtp_draft.zig b/zig/src/families/flashnext/cuda_mtp_draft.zig
-index ab2a71a..f2ca038 100644
+index 0744b73b..1e703cc4 100644
 --- a/zig/src/families/flashnext/cuda_mtp_draft.zig
 +++ b/zig/src/families/flashnext/cuda_mtp_draft.zig
-@@ -62,6 +62,8 @@ pub const Draft = struct {
+@@ -73,6 +73,8 @@ pub const Draft = struct {
      gen: u64 = 0,
      label: []const u8 = "unbound",
      pooled_lane: bool = false,
@@ -772,66 +769,11 @@ index ab2a71a..f2ca038 100644
      media: ?@import("cuda_media.zig").View = null,
      gpa: std.mem.Allocator,
 diff --git a/zig/src/families/flashnext/cuda_mtp_draw.zig b/zig/src/families/flashnext/cuda_mtp_draw.zig
-index 7262024..36f27bf 100644
+index 8f7f2e35..3912a9c8 100644
 --- a/zig/src/families/flashnext/cuda_mtp_draw.zig
 +++ b/zig/src/families/flashnext/cuda_mtp_draw.zig
-@@ -84,6 +84,54 @@ fn candidates(h: *const mtp.Head, st: cuda.Stream, d: *mtp.Draft, scores: u64, v
-     return .{ .vals = vals, .cols = cols };
- }
- 
-+/// candidates' kernel alone (readCandidates after a synchronize reads it).
-+fn launchCandidates(h: *const mtp.Head, st: cuda.Stream, d: *mtp.Draft, scores: u64, v: usize, ld: usize, rows: usize, k: usize) !void {
-+    const tv = d.best.ptr + max_rows * 16;
-+    try h.topk(st, scores, v, ld, rows, k, tv, tv + max_rows * topk_max * 2);
-+}
-+
-+fn readCandidates(st: cuda.Stream, d: *mtp.Draft, rows: usize, k: usize) !struct { vals: []u16, cols: []i32 } {
-+    const tv = d.best.ptr + max_rows * 16;
-+    const tc = tv + max_rows * topk_max * 2;
-+    const vals = d.host[0 .. rows * k];
-+    const cols: []i32 = @alignCast(std.mem.bytesAsSlice(i32, std.mem.sliceAsBytes(d.host[max_rows * topk_max ..][0 .. 2 * rows * k])));
-+    try copyReady(st, std.mem.sliceAsBytes(vals), tv);
-+    try copyReady(st, std.mem.sliceAsBytes(cols), tc);
-+    return .{ .vals = vals, .cols = cols };
-+}
-+
-+/// draws over several windows: each one's kernels queued, one synchronize, then each window read as draws reads it.
-+/// A window draws needs whole rows for (masks, a wider top_k) takes draws itself afterwards.
-+pub fn drawsMany(h: *const mtp.Head, st: cuda.Stream, gpa: std.mem.Allocator, ds: []const *mtp.Draft, sms: []const ?Sampling, masks: []const []const u32, outs: []const []u32) !void {
-+    for (ds, sms, masks) |d, sm, m| {
-+        if (m.len != 0) continue;
-+        try h.best(st, d.logits.ptr, vocab, vocab, d.rows, d.best.ptr);
-+        if (mtp.isSampled(sm) and usable(sm.?)) try launchCandidates(h, st, d, d.logits.ptr, vocab, vocab, d.rows, sm.?.top_k);
-+    }
-+    try st.synchronize();
-+    if (@import("cuda_head2.zig").current) |h2| h2.report(st);
-+    for (ds, sms, masks, outs) |d, sm, m, out| {
-+        const n = d.rows;
-+        var pending: [max_rows]u32 = undefined;
-+        if (m.len == 0 and !mtp.isSampled(sm)) {
-+            try checkBest(st, d, null);
-+            for (pending[0..n], 0..) |*t, r| t.* = try full.pickBest(d.best_host[r * 4 ..][0..4].*);
-+        } else if (m.len == 0 and usable(sm.?)) {
-+            const k: usize = sm.?.top_k;
-+            const c = try readCandidates(st, d, n, k);
-+            try checkBest(st, d, null);
-+            for (pending[0..n], 0..) |*t, r| t.* = drawTopk(gpa, c.vals[r * k ..][0..k], c.cols[r * k ..][0..k], null, d.fed0 + 1 + r, sm.?) catch |err| {
-+                if (err == error.ProposalNonfinite) badVerify(d, r, d.best_host[r * 4 ..][0..4].*, null, false);
-+                return err;
-+            };
-+        } else {
-+            try draws(h, st, gpa, d, sm, m, out);
-+            continue;
-+        }
-+        @memcpy(out[0..n], pending[0..n]);
-+    }
-+}
-+
- /// The head's sampled draft from its candidates: drawRow's draw, and the drawn token's probability under `lse`.
- pub fn pickHead(h: *const mtp.Head, st: cuda.Stream, gpa: std.mem.Allocator, d: *mtp.Draft, lse: f32, position: u64, s: Sampling) !Pick {
-     const n = h.ids.len;
-@@ -116,6 +164,7 @@ pub fn draws(h: *const mtp.Head, st: cuda.Stream, gpa: std.mem.Allocator, d: *mt
-     if (masks.len == 0) try h.best(st, d.logits.ptr, vocab, vocab, n, d.best.ptr);
+@@ -124,6 +124,7 @@ pub fn draws(h: *const mtp.Head, st: cuda.Stream, gpa: std.mem.Allocator, d: *mt
+     if (bestFirst(sm, masks) and !queued) try h.best(st, d.logits.ptr, vocab, vocab, n, d.best.ptr);
      if (!mtp.isSampled(sm) and masks.len == 0) {
          try st.synchronize();
 +        if (@import("cuda_head2.zig").current) |h2| h2.report(st);
@@ -839,19 +781,19 @@ index 7262024..36f27bf 100644
          for (pending[0..n], 0..) |*t, r| t.* = try full.pickBest(d.best_host[r * 4 ..][0..4].*);
          @memcpy(out[0..n], pending[0..n]);
 diff --git a/zig/src/families/flashnext/cuda_mtp_ops.zig b/zig/src/families/flashnext/cuda_mtp_ops.zig
-index 67489ee..e649c25 100644
+index 19ef850f..ea6d1ecb 100644
 --- a/zig/src/families/flashnext/cuda_mtp_ops.zig
 +++ b/zig/src/families/flashnext/cuda_mtp_ops.zig
-@@ -289,7 +289,7 @@ pub fn Ops(comptime Tri: type) type {
+@@ -330,7 +330,7 @@ pub fn Ops(comptime Tri: type) type {
+             d.rows = n;
              d.history = seq.history;
              @memcpy(d.ids[0..n], ids);
-             if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.tail_at, seq.tail.ptr, ple_tail_n * wide * 2);
--            try o.e.forward(Tri, o.tri, seq, ids, .{ .logits = .all, .logits_out = d.logits.ptr, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .host_logits = @import("cuda_batch_state.zig").verifyHostLogits() });
-+            try o.e.forward(Tri, o.tri, seq, ids, .{ .logits = .all, .logits_out = d.logits.ptr, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .host_logits = @import("cuda_batch_state.zig").verifyHostLogits(), .head_k = d.head_k });
-             if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.nrow_at, o.e.batch_s.?.ple_nrow, n * wide * 2);
+-            const hooks: batch.Hooks = .{ .logits = .all, .logits_out = d.logits.ptr, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .host_logits = @import("cuda_batch_state.zig").verifyHostLogits() };
++            const hooks: batch.Hooks = .{ .logits = .all, .logits_out = d.logits.ptr, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .host_logits = @import("cuda_batch_state.zig").verifyHostLogits(), .head_k = d.head_k };
+             try verifyTail(o, seq, d, ids, hooks, keeps);
              d.open = keeps;
          }
-@@ -315,7 +315,7 @@ pub fn Ops(comptime Tri: type) type {
+@@ -356,7 +356,7 @@ pub fn Ops(comptime Tri: type) type {
                  d.history = seq.history;
                  @memcpy(d.ids[0..n], ids);
                  if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.tail_at, seq.tail.ptr, ple_tail_n * wide * 2);
@@ -860,32 +802,28 @@ index 67489ee..e649c25 100644
              }
              try o.e.windows(Tri, o.tri, wins, out);
              var row0: usize = 0;
-@@ -374,6 +374,11 @@ pub fn Ops(comptime Tri: type) type {
+@@ -415,6 +415,7 @@ pub fn Ops(comptime Tri: type) type {
              return draw.draws(o.h, o.stream(), o.e.gpa, d, sm, masks, out);
          }
  
 +        /// draws for several windows of one verify group: their kernels, one synchronize, then each window's rows.
-+        pub fn drawsMany(o: Self, ds: []const *Draft, sms: []const ?Sampling, masks: []const []const u32, outs: []const []u32) !void {
-+            return draw.drawsMany(o.h, o.stream(), o.e.gpa, ds, sms, masks, outs);
-+        }
-+
          /// Keep the window's first `keep` rows (Python forward.commit) from its saved rows; a repeat is a no-op.
          pub fn rollback(o: Self, seq: *prompt.Seq, d: *Draft, keep: usize) !void {
              if (o.main) |m| return m.rollback(m.ptr, seq, d, keep);
 diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
-index 0f64844..8950b67 100644
+index 3b163d75..ed22b3c4 100644
 --- a/zig/src/families/flashnext/cuda_prompt.zig
 +++ b/zig/src/families/flashnext/cuda_prompt.zig
-@@ -111,6 +111,8 @@ pub const Engine = struct {
+@@ -107,6 +107,8 @@ pub const Engine = struct {
      table: embed.Table,
      mixer: HcW,
      head_q: Q4,
 +    /// The two-stage verify head (cuda_head2.zig), null: off.
-+    head2: ?*@import("cuda_head2.zig").Head2,
++    head2: ?*@import("cuda_head2.zig").Head2 = null,
      eos: i64,
      layers: [layers_n]Layer,
      n_layers: usize,
-@@ -192,6 +194,12 @@ pub const Engine = struct {
+@@ -201,6 +203,12 @@ pub const Engine = struct {
              e.head_q = try uploadQ4(gpa, driver, head_w.w, head_w.s, head_w.b, vocab, dims / 8);
          }
          errdefer e.head_q.free();
@@ -898,7 +836,7 @@ index 0f64844..8950b67 100644
          var pack_mod = try cuda.Module.load(driver, cuda.kernels.experts_pack);
          defer pack_mod.unload();
          const pack_fn = try pack_mod.function(weights.pack_symbol);
-@@ -234,6 +242,7 @@ pub const Engine = struct {
+@@ -251,6 +259,7 @@ pub const Engine = struct {
          e.batch_k.deinit();
          e.ngram.deinit();
          for (e.layers[0..e.n_layers]) |*l| l.free(e.gpa);
@@ -906,7 +844,7 @@ index 0f64844..8950b67 100644
          e.head_q.free();
          e.mixer.free();
          e.table.deinit();
-@@ -273,7 +282,7 @@ pub const Engine = struct {
+@@ -290,7 +299,7 @@ pub const Engine = struct {
      /// The resident weights a pass reads, with the taught layers' pockets.
      pub fn model(e: *Engine) batch.Model {
          const m = e.pockets.mask();
@@ -916,7 +854,7 @@ index 0f64844..8950b67 100644
  
      /// The weights a pass of streams that read the model as shipped reads (untaught): the pockets left out.
 diff --git a/zig/src/families/flashnext/cuda_prompt_windows.zig b/zig/src/families/flashnext/cuda_prompt_windows.zig
-index 601bfbd..58c2b94 100644
+index 601bfbd4..58c2b94c 100644
 --- a/zig/src/families/flashnext/cuda_prompt_windows.zig
 +++ b/zig/src/families/flashnext/cuda_prompt_windows.zig
 @@ -21,13 +21,16 @@ pub fn forwardGraph(e: *Engine, comptime Tri: type, p: *batch.Pass(Tri), seq: *S
@@ -956,18 +894,18 @@ index 601bfbd..58c2b94 100644
          try e.graphs.shared.run(e.gpa, e.stream.*, key, window_graph.Chunk(batch.Pass(Tri)){ .p = &p, .ids = ids, .pos0 = 0 });
      } else try p.chunk(ids, 0, null);
 diff --git a/zig/src/families/flashnext/cuda_window_graph.zig b/zig/src/families/flashnext/cuda_window_graph.zig
-index e1ec60a..5451a61 100644
+index 066322cf..7304911d 100644
 --- a/zig/src/families/flashnext/cuda_window_graph.zig
 +++ b/zig/src/families/flashnext/cuda_window_graph.zig
-@@ -114,6 +114,7 @@ pub const Key = struct {
-         h.geometry(.at(pos0 + rows, seq.cap));
-         h.values(&[_]u64{ seq.gen, seq.cap, pieces(seq), s.h, s.cap, scores, model, hooks.logits_out, hooks.streams });
-         h.keep(hooks.keep);
+@@ -135,6 +135,7 @@ pub const Key = struct {
+             const tv = tail.values();
+             h.values(&tv);
+         }
 +        h.fixed(hooks.head_k);
          return .{ .rows = @intCast(rows), .shape = h.shape.final(), .moving = h.moving.final() };
      }
  };
-@@ -143,8 +144,9 @@ pub const SharedKey = struct {
+@@ -164,8 +165,9 @@ pub const SharedKey = struct {
      shape: u64,
      moving: u64,
  
@@ -978,3 +916,16 @@ index e1ec60a..5451a61 100644
          var rows: usize = 0;
          for (lanes) |l| {
              h.fixed(l.rows);
+diff --git a/zig/src/families/flashnext/cuda_window_graph_test.zig b/zig/src/families/flashnext/cuda_window_graph_test.zig
+index 4183d94e..b934dec7 100644
+--- a/zig/src/families/flashnext/cuda_window_graph_test.zig
++++ b/zig/src/families/flashnext/cuda_window_graph_test.zig
+@@ -366,7 +366,7 @@ fn sharedKey(lanes: []const parts.Lane) wg.SharedKey {
+     var s: parts.Scratch = undefined;
+     s.h = 0x3000;
+     s.cap = 64;
+-    return .init(lanes, &s, 0x5000, 0x4000, 0x6000, false);
++    return .init(lanes, &s, 0x5000, 0x4000, 0x6000, false, 0);
+ }
+ 
+ test "shared window keys: any lane's layer at a new address is a new key on the same slot; equal tables equal keys" {

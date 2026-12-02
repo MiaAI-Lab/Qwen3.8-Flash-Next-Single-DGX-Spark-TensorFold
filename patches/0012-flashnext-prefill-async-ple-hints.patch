@@ -1,8 +1,8 @@
 diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
-index d3fb067..dd6cbf1 100644
+index 026e90cf..145258cf 100644
 --- a/zig/src/families/flashnext/cuda_lanes.zig
 +++ b/zig/src/families/flashnext/cuda_lanes.zig
-@@ -351,7 +351,8 @@ pub fn Namespace(comptime Tri: type) type {
+@@ -339,7 +339,8 @@ pub fn Namespace(comptime Tri: type) type {
                  defer snaps.dropPrepared(self, l);
                  const cut = snaps.cut(self, s, l, ids, at, @min(ids.len, at + rows), &marks);
                  const last = cut.stop == ids.len;
@@ -13,10 +13,10 @@ index d3fb067..dd6cbf1 100644
                      try self.ops().prefillChunk(&l.seq, d, ids, at, cut.stop, marks);
                  } else if (self.ranks) |r| {
 diff --git a/zig/src/families/flashnext/cuda_ple.zig b/zig/src/families/flashnext/cuda_ple.zig
-index b1a8921..d52bf00 100644
+index 2be423e9..317e29e1 100644
 --- a/zig/src/families/flashnext/cuda_ple.zig
 +++ b/zig/src/families/flashnext/cuda_ple.zig
-@@ -507,6 +507,7 @@ pub const Ngram = struct {
+@@ -517,6 +517,7 @@ pub const Ngram = struct {
      };
  
      pub const warmAhead = @import("cuda_ple_ahead.zig").warm;
@@ -25,7 +25,7 @@ index b1a8921..d52bf00 100644
      /// `embedding` for each token after `history` (moved past the chunk) into out and xs, read by up to 128 threads.
      pub fn rows(g: *const Ngram, history: []i64, tokens: []const u32, out: []u16, xs: []f32) !void {
 diff --git a/zig/src/families/flashnext/cuda_ple_ahead.zig b/zig/src/families/flashnext/cuda_ple_ahead.zig
-index b2a49be..c588926 100644
+index 9024b263..6c9f38dd 100644
 --- a/zig/src/families/flashnext/cuda_ple_ahead.zig
 +++ b/zig/src/families/flashnext/cuda_ple_ahead.zig
 @@ -1,4 +1,5 @@
@@ -34,8 +34,8 @@ index b2a49be..c588926 100644
 +//! so no worker outlives the prompt or shard it borrows (TF_FLASHNEXT_WARM_ASYNC=0: the old synchronous call).
  const std = @import("std");
  const ple = @import("cuda_ple.zig");
- pub fn enabled(value: ?[]const u8) bool {
-@@ -22,6 +23,30 @@ pub fn warm(g: anytype, tokens: []const u32, from: usize, to: usize) void {
+ pub fn warm(g: anytype, tokens: []const u32, from: usize, to: usize) void {
+@@ -18,6 +19,30 @@ pub fn warm(g: anytype, tokens: []const u32, from: usize, to: usize) void {
      }
  }
  
@@ -66,7 +66,7 @@ index b2a49be..c588926 100644
  test "PLE read-ahead: future hashes equal a full token history and flags leave no borrowed work" {
      const Recorder = struct {
          var ids: [128]i64 = undefined;
-@@ -82,3 +107,9 @@ test "PLE table warm-up: no read-ahead thread unless TF_FLASHNEXT_TABLE_WARM=1"
+@@ -76,3 +101,9 @@ test "PLE table warm-up: no read-ahead thread unless TF_FLASHNEXT_TABLE_WARM=1"
      g.warm();
      try std.testing.expect(g.warmer == null);
  }

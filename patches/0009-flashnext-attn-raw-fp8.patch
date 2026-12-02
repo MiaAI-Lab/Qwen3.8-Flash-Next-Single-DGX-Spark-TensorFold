@@ -1,8 +1,8 @@
 diff --git a/docs/recipes/flash-next-cuda.md b/docs/recipes/flash-next-cuda.md
-index 86f29dd..bca1396 100644
+index 3f5b706e..fc9aa07c 100644
 --- a/docs/recipes/flash-next-cuda.md
 +++ b/docs/recipes/flash-next-cuda.md
-@@ -57,6 +57,14 @@ a reply still does not depend on chunking, cached prefixes, drafts or concurrenc
+@@ -68,6 +68,14 @@ a reply still does not depend on chunking, cached prefixes, drafts or concurrenc
  it is W4A4 arithmetic: replies differ from the W4A16 ones. On a GB10 it cuts the 16k prompt's routed gate-up from
  about 1.17 s to 0.6 s; decode gets slightly slower. Opt-in only.
  
@@ -18,7 +18,7 @@ index 86f29dd..bca1396 100644
  odd K32 groups and shared-expert skips. The normal CUDA kernel contract adds both replacement kernels and their
  rounding-order controls. Their compiler resource slots remain pending until measured for each served SM.
 diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
-index f2c78ca..9440a1b 100644
+index 417b08c3..5d7f7d8f 100644
 --- a/zig/build/cuda_kernels.zig
 +++ b/zig/build/cuda_kernels.zig
 @@ -70,7 +70,7 @@ pub const kernels = [_]Kernel{
@@ -31,7 +31,7 @@ index f2c78ca..9440a1b 100644
      .{ .name = "experts3_prefill", .flags = &.{"-O3"} },
      .{ .name = "moe", .flags = &.{"-O3"} }, // cuda/moe.py: softmax top-k routing with a sigmoid-gated shared expert
 diff --git a/zig/kernels/cuda/flashnext_attn.cu b/zig/kernels/cuda/flashnext_attn.cu
-index 0a2af2e..437d6bf 100644
+index 2906d14c..5c0642bc 100644
 --- a/zig/kernels/cuda/flashnext_attn.cu
 +++ b/zig/kernels/cuda/flashnext_attn.cu
 @@ -33,6 +33,27 @@ __device__ __forceinline__ float rope(float xn, float xpn, int d, int half, int
@@ -62,13 +62,15 @@ index 0a2af2e..437d6bf 100644
  using qmm_frag::ldmatrix4t;
  
  __device__ __forceinline__ int partner(int d, int half) {
-@@ -83,8 +104,26 @@ __device__ __forceinline__ void kv8_store(unsigned char* __restrict__ KC, unsign
+@@ -82,10 +103,26 @@ __device__ __forceinline__ void kv8_store(unsigned char* __restrict__ KC, unsign
+     if (d == 0) *reinterpret_cast<uint4*>(KC + slot * KS + HD) = make_uint4(static_cast<unsigned>(ek) << 23, static_cast<unsigned>(ev) << 23, 0u, 0u);
  }
  
- // Eight e4m3 codes (two words of a row) times s as eight bf16 (one 16-byte store): every product is a bf16 value, so the
--// widening through half and fp32 is exact.
-+// widening through half and fp32 is exact. sm_120 family targets (nvcc 13.2+): cvt.rn.bf16x2.e4m3x2 and one bf16x2 fma by s
-+// (a power of two or 0, exact in bf16) give the same bits on every code pair and scale (all 65536 pairs x 255 exponents).
+-// Eight e4m3 codes (two words of a row) times s (fp32 power-of-two scale bits) as eight bf16 (one 16-byte store).
+-// For biased scale exponents <= 134 (scale <= 2^7, amax <= 57,344), fp8pair_unit folds 2^(ek - 7) in one bf16x2 FMA;
+-// larger exponents fall back to fp32 so every valid exponent in [1, 254] keeps the exact same bits.
++// Eight e4m3 codes (two words of a row) times s_bits (fp32 power-of-two scale bits) as eight bf16 (one 16-byte store).
++// sm_120 family targets (nvcc 13.2+): cvt.rn.bf16x2.e4m3x2 and one bf16x2 fma by s give the exact same bits on every code pair and scale.
 +#if defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1200 && (__CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1302)
 +#define FN_KV8_NATIVE 1
 +#else
@@ -82,15 +84,15 @@ index 0a2af2e..437d6bf 100644
 +    return r;
 +}
 +#endif
- __device__ __forceinline__ uint4 kv8_widen8(uint32_t w0, uint32_t w1, float s) {
+ __device__ __forceinline__ uint4 kv8_widen8(uint32_t w0, uint32_t w1, uint32_t s_bits) {
 +#if FN_KV8_NATIVE
-+    const uint32_t s2 = (__float_as_uint(s) >> 16) * 0x10001u;
++    const uint32_t s2 = (s_bits >> 16) * 0x10001u;
 +    return make_uint4(kv8_pair(w0, s2), kv8_pair(w0 >> 16, s2), kv8_pair(w1, s2), kv8_pair(w1 >> 16, s2));
 +#else
-     const __nv_fp8x2_storage_t* p0 = reinterpret_cast<const __nv_fp8x2_storage_t*>(&w0);
-     const __nv_fp8x2_storage_t* p1 = reinterpret_cast<const __nv_fp8x2_storage_t*>(&w1);
-     uint4 r;
-@@ -96,6 +135,7 @@ __device__ __forceinline__ uint4 kv8_widen8(uint32_t w0, uint32_t w1, float s) {
+     const uint32_t ek = s_bits >> 23;
+     if (ek <= 134u) {
+         const uint32_t u = (ek + 120u) << 7;
+@@ -105,6 +142,7 @@ __device__ __forceinline__ uint4 kv8_widen8(uint32_t w0, uint32_t w1, uint32_t s
          out[i] = *reinterpret_cast<const uint32_t*>(&b);
      }
      return r;
@@ -98,7 +100,7 @@ index 0a2af2e..437d6bf 100644
  }
  
  }  // namespace fn_attn
-@@ -230,7 +270,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_gate(const __nv_bfloat
+@@ -239,7 +277,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_gate(const __nv_bfloat
      const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
      const float o = bf(O[(static_cast<long long>(r) * NQ + h) * HD + d]);
      const float g = bf(P[static_cast<long long>(r) * PW + h * 2 * HD + HD + d]);
@@ -107,7 +109,7 @@ index 0a2af2e..437d6bf 100644
      OUT[static_cast<long long>(r) * NQ * HD + h * HD + d] = __float2bfloat16_rn(out);
      const float sum = warp_sum(out);
      if ((d & 31) == 0) XS[static_cast<long long>(r) * (NQ * HD / 32) + h * (HD / 32) + d / 32] = sum;
-@@ -522,7 +562,7 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
+@@ -542,7 +580,7 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
              const float tm = fmaxf(fmaxf(red_m[0][row], red_m[1][row]), fmaxf(red_m[2][row], red_m[3][row]));
              const bool active = tm != -INFINITY;
              next_m[h] = active ? fmaxf(m[h], tm) : m[h];
@@ -116,7 +118,7 @@ index 0a2af2e..437d6bf 100644
              rows[h] = 0.0f;
          }
  #pragma unroll
-@@ -530,7 +570,7 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
+@@ -550,7 +588,7 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
  #pragma unroll
              for (int e = 0; e < 4; ++e) {
                  const int h = e >> 1;
@@ -125,7 +127,7 @@ index 0a2af2e..437d6bf 100644
                  rows[h] = __fadd_rn(rows[h], p);
                  ps[g + 8 * h][warp * 8 * JT + jt * 8 + 2 * t + (e & 1)] = __float2bfloat16_rn(p);
              }
-@@ -571,8 +611,8 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
+@@ -591,8 +629,8 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
          for (int h = 0; h < 2; ++h) {
              const bool active = l[h] > 0.0f;
              const float next = active ? fmaxf(mm[h], m[h]) : mm[h];
@@ -136,7 +138,7 @@ index 0a2af2e..437d6bf 100644
  #pragma unroll
              for (int q = 0; q < 8; ++q)
  #pragma unroll
-@@ -720,8 +760,8 @@ __device__ __forceinline__ void fn_attn_merge_body(const float* __restrict__ PO,
+@@ -740,8 +778,8 @@ __device__ __forceinline__ void fn_attn_merge_body(const float* __restrict__ PO,
              const float cm = PM[base], cl = PL[base], co = PO[base * HD + d];
              const bool active = cl > 0.0f;
              const float next = active ? fmaxf(m, cm) : m;
@@ -147,7 +149,7 @@ index 0a2af2e..437d6bf 100644
              o = __fmaf_rn(co, b, __fmul_rn(o, a));
              l = __fmaf_rn(cl, b, __fmul_rn(l, a));
              m = next;
-@@ -738,6 +778,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_merge(const float* __r
+@@ -758,6 +796,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_merge(const float* __r
      fn_attn_merge_body(PO, PM, PL, POS0, OUT, NKR, SPR, H, HK, G, CH, NCH, QSA);
  }
  
@@ -157,7 +159,7 @@ index 0a2af2e..437d6bf 100644
  // The indexer scores 8 rows a block, every head, the sums in fn_qsa_scores' order (its bits).
 diff --git a/zig/kernels/cuda/flashnext_attn_raw.cuh b/zig/kernels/cuda/flashnext_attn_raw.cuh
 new file mode 100644
-index 0000000..e501038
+index 00000000..e501038e
 --- /dev/null
 +++ b/zig/kernels/cuda/flashnext_attn_raw.cuh
 @@ -0,0 +1,278 @@
@@ -440,7 +442,7 @@ index 0000000..e501038
 +    fn_attn_raw::fused_kv8(Q, KC, VC, POS0, reinterpret_cast<__nv_bfloat16*>(OUT), IDS, NKR, SPR, H, HK, G, CH, SCALE, IDW, QSA);
 +}
 diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
-index 38ca4b0..93b682a 100644
+index 7d834aa9..4331abbe 100644
 --- a/zig/src/families/flashnext/cuda_glue.zig
 +++ b/zig/src/families/flashnext/cuda_glue.zig
 @@ -16,6 +16,11 @@ fn chunkSmem(buffers: u32) u32 {
@@ -455,15 +457,15 @@ index 38ca4b0..93b682a 100644
  /// Rows up to which attention reads the next tile ahead (fewer blocks, so latency, not occupancy, sets the time).
  pub const ahead_rows = 16;
  
-@@ -87,6 +92,7 @@ const Fns = struct {
-     prep_media_kv8: cuda.Function,
-     chunks_kv8: cuda.Function,
+@@ -89,6 +94,7 @@ const Fns = struct {
      fused_kv8: cuda.Function,
+     prep_lanes_kv8: cuda.Function,
+     chunks_lanes_kv8: cuda.Function,
 +    fused_kv8_raw: cuda.Function,
  };
  
  /// The captured entry points our glue replaces, by Triton name (TF_FLASHNEXT_OWNED lists them).
-@@ -113,6 +119,9 @@ fn mixedFromEnv() u32 {
+@@ -115,6 +121,9 @@ fn mixedFromEnv() u32 {
  pub const Glue = struct {
      /// Entries ours run even with a captured set loaded (TF_FLASHNEXT_OWNED, read once at load).
      mixed: u32 = 0,
@@ -473,7 +475,7 @@ index 38ca4b0..93b682a 100644
      hc: cuda.Module,
      attn: cuda.Module,
      emb: cuda.embed_rows.EmbedRows,
-@@ -124,6 +133,7 @@ pub const Glue = struct {
+@@ -126,6 +135,7 @@ pub const Glue = struct {
          if (!cuda.kernels.available) return error.BuiltWithoutKernels;
          var g: Glue = undefined;
          g.mixed = mixedFromEnv();
@@ -481,23 +483,23 @@ index 38ca4b0..93b682a 100644
          g.hc = try cuda.Module.load(d, cuda.kernels.flashnext_hc);
          errdefer g.hc.unload();
          g.attn = try cuda.Module.load(d, cuda.kernels.flashnext_attn);
-@@ -186,6 +196,7 @@ pub const Glue = struct {
-             .prep_media_kv8 = try g.attn.function("fn_attn_prep_media_kv8"),
-             .chunks_kv8 = try g.attn.function("fn_attn_chunks_kv8"),
+@@ -190,6 +200,7 @@ pub const Glue = struct {
              .fused_kv8 = try g.attn.function("fn_attn_fused_kv8"),
+             .prep_lanes_kv8 = try g.attn.function("fn_attn_prep_lanes_kv8"),
+             .chunks_lanes_kv8 = try g.attn.function("fn_attn_chunks_lanes_kv8"),
 +            .fused_kv8_raw = try g.attn.function("fn_attn_fused_kv8_raw"),
          };
          try g.f.chunks.allowDynamicShared(chunkSmem(1));
          try g.f.chunks_ahead.allowDynamicShared(chunkSmem(2));
-@@ -197,6 +208,7 @@ pub const Glue = struct {
-         try g.f.fused_paged.allowDynamicShared(oneSmem());
+@@ -202,6 +213,7 @@ pub const Glue = struct {
          try g.f.chunks_kv8.allowDynamicShared(oneSmem());
          try g.f.fused_kv8.allowDynamicShared(oneSmem());
+         try g.f.chunks_lanes_kv8.allowDynamicShared(oneSmem());
 +        try g.f.fused_kv8_raw.allowDynamicShared(rawSmem(tile_heads));
          return g;
      }
  
-@@ -332,6 +344,7 @@ pub const Glue = struct {
+@@ -337,6 +349,7 @@ pub const Glue = struct {
          ints(&a, &.{ h.q, kv, group, 512 });
          a.add(@as(f32, 0.0625));
          ints(&a, &.{ wt.index_idw, 1 });

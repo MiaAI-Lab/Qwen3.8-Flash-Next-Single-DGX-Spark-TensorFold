@@ -60,11 +60,11 @@ if [[ "$ABLIT" == 1 ]]; then
 fi
 unset _pin
 
-# The engine: TensorFold's Zig engine (tensorfold-native), built from TF_REPO at TF_REF (the v1.2.7 release) with patches/*.patch
+# The engine: TensorFold's Zig engine (tensorfold-native), built from TF_REPO at TF_REF (the v1.3.8 release) with patches/*.patch
 # applied (git apply in the checkout's root), with Zig ZIG_VERSION. Only the Zig build goes into the image, plus the two
 # image decoders the engine wants (libjpeg-turbo for JPEG, libwebp's decoder for WebP), built from pinned sources.
 TF_REPO="${TF_REPO:-https://github.com/ashhart/TensorFold.git}"
-TF_REF="${TF_REF:-93a2e93ecebff8aa52b88e58c5dd222516e69c5f}"   # v1.2.7
+TF_REF="${TF_REF:-fb00ac31e4823c7370006a51f60b2727c997a205}"   # v1.3.8
 ZIG_VERSION="${ZIG_VERSION:-0.17.0}"
 ZIG_SHA256="${ZIG_SHA256:-9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8}"
 BASE_IMAGE="${BASE_IMAGE:-nvcr.io/nvidia/pytorch:26.07-py3}"
@@ -85,9 +85,9 @@ FFMPEG_VERSION=9.0.2
 FFMPEG_SHA256=8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
 # libtfgrammar.so (structured output, tool_choice "required" and named functions) comes prebuilt from TensorFold's own release archive, checked against its SHA-256;
 # the archive ships it with xgrammar's Apache-2.0 notices. TF_RELEASE is the release that matches TF_REF.
-TF_RELEASE_VERSION=1.2.7
-TF_RELEASE_AARCH64_SHA256=250b7cd3d1aa2685cbf011f501c4f10bbff44c6ccd876dc63a7a4bbf337ed01b
-TF_TAG="v1.2.7-${TF_REF:0:7}"
+TF_RELEASE_VERSION=1.3.8
+TF_RELEASE_AARCH64_SHA256=908d5444d2ab025c20723cade2d9efc9bdc0ce655909966a4ac2ad2be8cb0f9e
+TF_TAG="v1.3.8-${TF_REF:0:7}"
 IMAGE="${IMAGE:-tensorfold-qwen38:${TF_TAG}}"
 image_hash() {
   ( cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
@@ -98,7 +98,7 @@ image_hash() {
 }
 GHCR_IMAGE="${GHCR_IMAGE:-ghcr.io/miaai-lab/qwen3.8-flash-next-single-dgx-spark-tensorfold}"
 # The published image of the current patch set (scripts/publish-image.sh): prepare.sh pulls it by digest while the patch hash matches IMAGE_TAG.
-# None is published for the v1.2.7 patch set yet, so prepare.sh tries $GHCR_IMAGE:<tag> and otherwise builds locally.
+# None is published for the v1.3.8 patch set yet, so prepare.sh tries $GHCR_IMAGE:<tag> and otherwise builds locally.
 # The v1.1.4 image stays in the registry: v1.1.4-eab8582-4baf16137ecd, sha256:5c6c42b9747318c1cd8b6cb85cb69493fff2e82cb23b61e49b9cf54cd09ac28e.
 IMAGE_TAG="${IMAGE_TAG:-}"
 IMAGE_DIGEST="${IMAGE_DIGEST:-}"
@@ -111,7 +111,7 @@ CONTAINER_NAME="${CONTAINER_NAME:-qwen38-flash-next-tf}"
 SERVED_NAME="${SERVED_NAME:-Qwen3.8-Flash-Next}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"
-# Native window 262,144; the Flash Next CUDA engine of TensorFold 1.2.7 has no YaRN extension (it refuses a legacy rope_scaling), so this is also the maximum.
+# Native window 262,144; the Flash Next CUDA engine of TensorFold 1.3.8 has no YaRN extension (it refuses a legacy rope_scaling), so this is also the maximum.
 CONTEXT="${CONTEXT:-262144}"
 # Requests decoded together. The engine admits each one inside its own budget (MemAvailable after load, less
 # TENSORFOLD_MEMORY_RESERVE_GIB, and with VISION=1 less another 2 GiB kept for the vision helper) and refuses one
@@ -120,12 +120,15 @@ CONTEXT="${CONTEXT:-262144}"
 # engine reports a 24.3 GiB sequence pool after load, one full 262,144 window is 4.4 GiB, so 5 streams x 262,144 fit
 # (21.9 GiB); 8 streams at full windows do not (35 GiB), they share the pool. 5 is the default for that reason.
 PARALLEL="${PARALLEL:-5}"
-# Prompt rows a pass (v1.2.7's default is 1,536; the v1.1.4 build's patch 0006 used 3,072). 3,072 prefills about 4% faster on a Spark
+# Prompt rows a pass (TensorFold's default since v1.3.2 too; it was 1,536 before, and the v1.1.4 build's patch 0006 used 3,072). 3,072 prefills about 4% faster on a Spark
 # (bench_streams.py, 4k to 126k tokens) for 0.8 GiB of the prompt cache; a stream decoding beside a prompt waits up to one pass for its token.
 export TF_FLASHNEXT_CHUNK="${TF_FLASHNEXT_CHUNK:-3072}"
+# Solo prompt chunk when no other stream is decoding (3,072 remains the chunk while another stream decodes): 4,096 fits 4k prompts in a single
+# pass and amortizes routed-expert weight reads for +0.53 GiB scratch (leaving ~27.2 GiB for 5 full 262k fp8 windows + ~2.8 GiB prompt cache).
+export TF_FLASHNEXT_CHUNK_SOLO="${TF_FLASHNEXT_CHUNK_SOLO:-4096}"
 # MTP: up to this many drafts a round (the engine's default is 6; drafts are checked, so replies match serial decoding).
 export TF_FLASHNEXT_DRAFTS="${TF_FLASHNEXT_DRAFTS:-6}"
-# v1.2.7 carries most of what patches 0004 and 0006 to 0017 of the v1.1.4 series did; these are its settings for them. None of them
+# TensorFold (since v1.2.7) carries most of what patches 0004 and 0006 to 0017 of the v1.1.4 series did; these are its settings for them. None of them
 # changes a reply's tokens. Already the engine's default (listed so a .env can turn them off): sampled streams in the batched draft
 # pass (was 0007), the GPU top-k candidates of a sampled draw (0008, TF_FLASHNEXT_GPU_TOPK), pending DeltaNet rows (0012), the shared
 # expert on a side stream and the lanes' DeltaNet steps in one launch (0016). The n-gram table is read with pread on Linux by default
@@ -138,59 +141,79 @@ export TF_FLASHNEXT_GDN_LANES="${TF_FLASHNEXT_GDN_LANES:-1}"
 # NVFP4 prompt experts on the shared-memory K32 tiles adapted from our patch 0014 (2: gate/up and down; 1 gate/up only; 0 off).
 export TF_FLASHNEXT_WARM_AHEAD="${TF_FLASHNEXT_WARM_AHEAD:-1}"
 export TF_FLASHNEXT_PROMPT_EXPERT_TILE="${TF_FLASHNEXT_PROMPT_EXPERT_TILE:-2}"
-# Prefill (patch 0004, the v1.1.4 series' 0006 and 0015 ported): prompt passes run the MXFP8 projections 1,024 columns or wider on a
-# 128 x 128 tile with the block scales folded into the weights (one fp32 sum over K; 1.4-1.65x the exact lane at a 3,072-row chunk,
-# +7-9% prefill; calls of 128 rows or fewer take its 64 x 64 form, same bits, so short prompts are not slower). Unlike the switches above it changes a prompt's numbers (within the exact kernels' rounding bound; each row's bits
-# do not depend on its chunk, so replies stay independent of drafting and batching); 0 keeps the exact kernels.
-export TF_FLASHNEXT_PROMPT_MX128="${TF_FLASHNEXT_PROMPT_MX128:-1024}"
+# Upstream's default since v1.3.5 (opt-in in v1.3.2 to v1.3.4), set here so a .env can turn it off: a prompt pass of 768 rows or more runs the BF16
+# hyper-connection read-out on two fused tiles (three launches instead of five, every output byte the same). On a Spark about 4% faster prefill (+3.5% to +5.2%) at 4k to 126k tokens, decode unchanged,
+# and the same greedy replies (exact.py --pad 3000, cold prompts of 1.6k to 82k tokens). 0 runs the unfused read-out.
+export TF_FLASHNEXT_READOUT_FUSED="${TF_FLASHNEXT_READOUT_FUSED:-1}"
+# Opt-in upstream since v1.3.4, on here: a shared decode round gathers every stream's n-gram rows in one pooled read instead of one call a
+# stream (rounds of up to 64 streams). The same rows, read and dequantized the same way, so replies are unchanged (exact.py byte-identical).
+# On a Spark, 5-stream decode on a fresh server (n-gram table still on disk) +4.7% sampled and +1.3% greedy; once the table is cached, +0.3%.
+# One stream and prefill are level. 0 keeps the per-stream gather.
+export TF_FLASHNEXT_GATHER_EARLY="${TF_FLASHNEXT_GATHER_EARLY:-1}"
+# Opt-in upstream since v1.3.5, on here: before serving, a self-check measures the widest verify window whose every row scores byte-equal to its
+# one-token step (with fp8 KV on a Spark: all 1,176 rows of widths 1 to 48), and a lone stream's copy window grows from 32 rows to that width, at most 48.
+# A check that fails or proves nothing past 32 keeps 32, so replies are unchanged (exact.py byte-identical). On a Spark a lone stream repeating a
+# ~1,900-token text decodes about 25% faster (314 to 392 tok/s); other decode and prefill are level. It costs about 15 s at load and 0.02 GiB a stream
+# (the prompt cache 4.1 to 3.9 GiB at 5 streams). 0 keeps the 32-row window and skips the check.
+export TF_FLASHNEXT_WINDOW_CHECK="${TF_FLASHNEXT_WINDOW_CHECK:-1}"
+# Left off (upstream opt-in of v1.3.6): TF_FLASHNEXT_GRAPH_TAIL=1 (#4544) is level on a Spark (1s greedy 54.5 against 54.2, copy 392 against 393).
+# Enabled here (all bit-identical to stock v1.3.7):
+#   - TF_FLASHNEXT_PREFILL_MTP_LEAN=1 (#4529, fixed upstream in v1.3.7 by #5358 / #5332): skips unused MTP attention/MoE during prefill
+#     while bounding lean pieces to fit s.part without growing shared scratch.
+#   - TF_FLASHNEXT_ATTN_LANES=1 (extended to fp8 KV by patch 0003, with fast bit-exact kv8_widen8): one-launch shared-round attention.
+#   - TF_FLASHNEXT_FUSED_SPLIT=1 (upstream GB10 win, with patch 0014 keeping grouped MXFP8 shared_expert gate+up below 2,048 + 0006 strided shared_down).
+#   - TF_FLASHNEXT_PDL=1 (patch 0015): Blackwell programmatic dependent launch on qmmf decode lanes.
+export TF_FLASHNEXT_PREFILL_MTP_LEAN="${TF_FLASHNEXT_PREFILL_MTP_LEAN:-1}"
+export TF_FLASHNEXT_ATTN_LANES="${TF_FLASHNEXT_ATTN_LANES:-1}"
+export TF_FLASHNEXT_FUSED_SPLIT="${TF_FLASHNEXT_FUSED_SPLIT:-1}"
+export TF_FLASHNEXT_PDL="${TF_FLASHNEXT_PDL:-1}"
 # Patches 0006, 0007 and 0009: the same bits as the kernels they replace (tools/exact.py hashes unchanged), 0 restores the old path.
 # HC_UPMIX: the hyper-connection up-projection mixes its own rows in its epilogue, so the [M, 10240] up rows never reach memory
 # (0006; the MXFP8 shared expert's down also writes its slot directly). HEAD_TWOSTAGE: the verify pass's lm_head in two exact
-# stages and one synchronize for a group's draws (0007). ATTN_RAW: prompt attention over the fp8 KV cache stages the raw codes
-# and converts in registers (0009, with KV_DTYPE=fp8).
+# stages (0007, composed with v1.3.7's batched drawsMany). ATTN_RAW: prompt attention over the fp8 KV cache stages the raw codes
+# and converts in registers via native sm_121a e4m3x2->bf16x2 (0009, with KV_DTYPE=fp8).
 export TF_FLASHNEXT_HC_UPMIX="${TF_FLASHNEXT_HC_UPMIX:-1}"
 export TF_FLASHNEXT_HEAD_TWOSTAGE="${TF_FLASHNEXT_HEAD_TWOSTAGE:-1}"
 export TF_FLASHNEXT_ATTN_RAW="${TF_FLASHNEXT_ATTN_RAW:-1}"
-# Opt-in W4A4 (patch 0008): =1 runs the prompt passes' routed MoE gate_up on Blackwell's block-scaled FP4 mma (sm_121a mxf4nvf4,
-# activations quantized to NVFP4): about 2,300-2,400 tok/s prefill (+12-15%). It changes the numbers (exact.py hashes differ); 0 keeps them.
-export TF_FLASHNEXT_PROMPT_FP4_TC="${TF_FLASHNEXT_PROMPT_FP4_TC:-0}"
-# Opt-in (patch 0010): =1 scores the QSA indexer of prompt passes on bf16 tensor cores (mma m16n8k16, fp32 accumulate): about 3x the
-# scores kernel, +2.8% prefill at 64k tokens (+0.8% at 16k). Same products, another add order, so a near-tie at the top-512 cut can
-# go the other way and replies can differ from the exact path (tools/exact.py self-consistency still holds); 0 keeps the exact bits.
-export TF_FLASHNEXT_QSA_TC="${TF_FLASHNEXT_QSA_TC:-0}"
-# Opt-in (patch 0011): =1 runs the DeltaNet recurrence of prompt passes of 128 rows or more chunkwise (the WY form, 16-row chunks, bf16
-# tensor cores with fp32 accumulation and hi/lo operands, the triangular solve and decays in fp32): the recurrence kernel is 2.2-2.5x
-# faster, +4-5% prefill at 16k and 64k tokens. Another order of sums, so outputs differ from the exact path by bf16 rounding flips
-# (0.5-1.6% of the layer's outputs by one ulp, state error ~1e-5) and replies can differ in wording; decode, verify passes, passes with
-# a prompt-cache mark inside and short passes keep the exact kernel. 0 keeps the exact bits.
-export TF_FLASHNEXT_GDN_WY="${TF_FLASHNEXT_GDN_WY:-0}"
 # Patch 0012 and the page cache (wave 8; the same bits, tools/exact.py hashes unchanged): WARM_ASYNC issues the next prompt chunk's n-gram
 # file hints (WARM_AHEAD) on a helper thread joined before the pass returns, instead of before the chunk launches (a 120-160 ms host gap
 # a chunk): +6% prefill at 16k tokens on fresh prompts, 0 restores the synchronous hints. TABLE_WARM reads the 26.8 GiB n-gram table
 # into the page cache after load (a background read of about 40 s; the cache gives it back under memory pressure, and `free` shows it
-# as buff/cache): a decode or prefill of text it has not seen reads RAM, not the NVMe (+4% decode at one stream and +2% prefill on fresh text,
-# 6% less first-run penalty); 0 leaves the table to the page cache's own pace.
+# as buff/cache): a decode or prefill of text it has not seen reads RAM, not the NVMe; 0 leaves the table to the page cache's own pace.
 export TF_FLASHNEXT_WARM_ASYNC="${TF_FLASHNEXT_WARM_ASYNC:-1}"
 export TF_FLASHNEXT_TABLE_WARM="${TF_FLASHNEXT_TABLE_WARM:-1}"
-# Opt-in (engine setting, wave 8): a prompt pass on a server whose streams are all prefilling or idle takes this many rows (the engine's
-# `lone_rows`; unset, a 5-stream server keeps TF_FLASHNEXT_CHUNK). 8192 is exact (the 8k-row passes' replies equal the 3,072-row ones'), +4.5% prefill
-# at 16k and +3.5% at 4k tokens, but its scratch takes 2.6 GiB of the 4.4 GiB prompt cache (1.2 GiB left) and a request that arrives during a
-# lone prefill waits up to one 8,192-row pass (about 3.7 s) for its first token. Unset keeps the production behaviour.
-[[ -z "${TF_FLASHNEXT_CHUNK_SOLO:-}" ]] || export TF_FLASHNEXT_CHUNK_SOLO
+# Prefill (patches 0004 + 0014): prompt passes run MXFP8 projections 640 columns or wider (including shared_expert gate/up/down, with direct
+# strided FP32 down_proj into y's slot and zero sharedScatter) on the 128 x 128 relaxed tile (one fp32 sum over K; calls of 128 rows or fewer
+# take its 64 x 64 form, same bits). Changes prompt numbers within the exact kernels' rounding bound; each row's bits stay independent of chunk,
+# drafting and batching. 0 keeps the exact kernels.
+export TF_FLASHNEXT_PROMPT_MX128="${TF_FLASHNEXT_PROMPT_MX128:-640}"
+# Prefill (patch 0015): prompt passes run NVFP4 routed experts on BF16 scale-folded K32 tiles (FACT=false, 64-row RT=4 down_f32, one fp32 mma
+# chain over K; decode and verify keep the exact factored kernels). Each row's bits stay independent of chunk, drafting and batching; 0 keeps
+# the exact factored K32 tiles.
+export TF_FLASHNEXT_PROMPT_EXPERT_FAST="${TF_FLASHNEXT_PROMPT_EXPERT_FAST:-1}"
+# Opt-in W4A4 (patch 0008): =1 runs the prompt passes' routed MoE gate_up on Blackwell's block-scaled FP4 mma (sm_121a mxf4nvf4,
+# activations quantized to NVFP4). It changes the numbers (exact.py hashes differ); 0 keeps them.
+export TF_FLASHNEXT_PROMPT_FP4_TC="${TF_FLASHNEXT_PROMPT_FP4_TC:-0}"
+# Opt-in (patch 0010): =1 scores the QSA indexer of prompt passes on bf16 tensor cores (mma m16n8k16, fp32 accumulate): about 3x the
+# scores kernel. Same products, another add order, so a near-tie at the top-512 cut can go the other way and replies can differ from
+# the exact path (tools/exact.py self-consistency still holds); 0 keeps the exact bits.
+export TF_FLASHNEXT_QSA_TC="${TF_FLASHNEXT_QSA_TC:-0}"
+# Opt-in (patch 0011): =1 runs the DeltaNet recurrence of prompt passes of 128 rows or more chunkwise (the WY form, 16-row chunks, bf16
+# tensor cores with fp32 accumulation and hi/lo operands, the triangular solve and decays in fp32). Another order of sums, so outputs
+# differ from the exact path by bf16 rounding flips; decode, verify passes, passes with a prompt-cache mark inside and short passes
+# keep the exact kernel. 0 keeps the exact bits.
+export TF_FLASHNEXT_GDN_WY="${TF_FLASHNEXT_GDN_WY:-0}"
 # Opt-in (patch 0013): =1 stores the MoE slots (each routed expert's output row and the shared expert's) in bf16 in passes of 256 rows or
 # more: the NVFP4 down tile and the MXFP8 shared down write half the bytes and the hyper-connection write-back reads half. Smaller passes
 # keep fp32 rows and the write-back rounds each slot to bf16 as it reads it, so a row's bits still do not depend on the pass it lands in
-# (replies stay independent of drafting, chunking and batching). +3.7% prefill at 16k tokens (+4.5% at 4k, +4.3% at 64k; +3.5% on top of
-# PROMPT_FP4_TC=1), decode untouched. It changes the numbers (every pass rounds the slots), so replies differ from the exact path's
-# in wording after a few dozen tokens; 0 keeps the exact bits.
+# (replies stay independent of drafting, chunking and batching). It changes the numbers (every pass rounds the slots); 0 keeps the exact bits.
 export TF_FLASHNEXT_MOE_B16="${TF_FLASHNEXT_MOE_B16:-0}"
-# The draft chain stops on the running product of its draft probabilities: keep draft j while p1*...*pj >= 0.4 (v1.2.7's default
-# TF_FLASHNEXT_CONFIDENCE, the rule patch 0017 restored). Beside other open streams v1.2.7 switches greedy chains to a 0.6 floor a
-# draft; TF_FLASHNEXT_SHARED_DRAFTS=0 keeps the product rule there too, as patch 0017 did up to 5 streams. Only draft rows change.
+# The draft chain stops on the running product of its draft probabilities: keep draft j while p1*...*pj >= 0.4 (TensorFold's default
+# TF_FLASHNEXT_CONFIDENCE, the rule patch 0017 restored). Since v1.3.7 (#5265) greedy chains beside other open streams use the same rule
+# (TF_FLASHNEXT_SHARED_DRAFTS was retired upstream). Only draft rows change.
 export TF_FLASHNEXT_CONFIDENCE="${TF_FLASHNEXT_CONFIDENCE:--0.4}"
-export TF_FLASHNEXT_SHARED_DRAFTS="${TF_FLASHNEXT_SHARED_DRAFTS:-0}"
 # The MTP draft head's rows in 4 bits (a fourth of the bytes a chained draft reads; v1.1.4's patch 0005 made it the default,
-# v1.2.7 keeps bf16 by default). Drafts are only proposals, so replies are the target's either way. bf16 for the exact head.
+# and TensorFold's own default since v1.3.3). Drafts are only proposals, so replies are the target's either way. bf16 for the exact head.
 export TF_FLASHNEXT_DRAFT_HEAD="${TF_FLASHNEXT_DRAFT_HEAD:-affine4}"
 # KV cache (--kv-cache). fp8 is the default (patch 0003): about 1.84x the pool of bf16, and lossy (~98.8% top-1 agreement with a
 # bf16 cache, so a free-running reply can differ). bf16 is exact: KV_DTYPE=bf16. FP8 works together with --vision.

@@ -1,8 +1,8 @@
 diff --git a/docs/recipes/flash-next-cuda.md b/docs/recipes/flash-next-cuda.md
-index 797dc6d..86f29dd 100644
+index 28f0e402..39f28cbd 100644
 --- a/docs/recipes/flash-next-cuda.md
 +++ b/docs/recipes/flash-next-cuda.md
-@@ -49,6 +49,14 @@ tensorfold-native serve nvidia/Qwen3.8-Flash-Next-NVFP4 --tp 2 --rank 0 --master
+@@ -63,6 +63,14 @@ tensorfold-native serve nvidia/Qwen3.8-Flash-Next-NVFP4 --tp 2 --rank 0 --master
  The pipeline adapts MiaAI-Lab's MIT recipe patch0014 and retains the same packed weights, BF16 activations,
  16-term dots, scale-FMA order and epilogue. This is an unqualified opt-in pending the GPU gates.
  
@@ -18,20 +18,20 @@ index 797dc6d..86f29dd 100644
  odd K32 groups and shared-expert skips. The normal CUDA kernel contract adds both replacement kernels and their
  rounding-order controls. Their compiler resource slots remain pending until measured for each served SM.
 diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
-index ce48e84..f2c78ca 100644
+index dd3ab1b3..0ae2191b 100644
 --- a/zig/build/cuda_kernels.zig
 +++ b/zig/build/cuda_kernels.zig
-@@ -96,7 +96,7 @@ pub const kernels = [_]Kernel{
+@@ -97,7 +97,7 @@ pub const kernels = [_]Kernel{
      .{ .name = "fp8_experts", .flags = &.{"-O3"}, .native_fp = true }, // fp8/experts.cu device code, fp8_experts_v6
      .{ .name = "exlr8", .flags = &.{ "-O3", "--fmad=false" } }, // ours: EXLR8 lane projections, the Metal kernels' order
      .{ .name = "exlr8_dense", .flags = &.{ "-O3", "--fmad=false" } }, // ours: EXLR8 dense matrices by row, the Metal order
 -    .{ .name = "nvfp4_experts_tile", .flags = &.{"-O3"}, .min_sm = 80 },
 +    .{ .name = "nvfp4_experts_tile", .flags = &.{"-O3"}, .min_sm = 80, .arch_specific = true }, // sm_121a: the FP4 tiles' block-scaled mma
+     .{ .name = "experts_bf16", .flags = &.{"-O3"} }, // ours: grouped bf16 experts on the plan, mma fragment blocks
+     .{ .name = "experts_mxfp4", .flags = &.{"-O3"} }, // ours: grouped MXFP4 experts as stored, experts_bf16's chain
      .{ .name = "nvfp4_experts", .flags = &.{"-O3"} }, // nvfp4/experts.cu's device code, the NVFP4 expert kernels
-     .{ .name = "nvfp4_experts32", .flags = &.{"-O3"} }, // ours: GLM's routed experts at block 32 with csf0 scales
-     .{ .name = "rank_sum", .flags = &.{"-O3"} }, // ours: the rank-order sum of a reduce-scatter (rank_scatter.zig)
 diff --git a/zig/kernels/cuda/nvfp4_experts_tile.cu b/zig/kernels/cuda/nvfp4_experts_tile.cu
-index 52b9913..014cb19 100644
+index 52b9913f..014cb191 100644
 --- a/zig/kernels/cuda/nvfp4_experts_tile.cu
 +++ b/zig/kernels/cuda/nvfp4_experts_tile.cu
 @@ -204,3 +204,306 @@ __device__ __forceinline__ void tile_body(const __nv_bfloat16* __restrict__ X, i
@@ -342,7 +342,7 @@ index 52b9913..014cb19 100644
 +  }
 +}
 diff --git a/zig/src/core/contract/nvfp4_tile_pending.zig b/zig/src/core/contract/nvfp4_tile_pending.zig
-index 5f9c153..87fddb6 100644
+index 5f9c153c..87fddb6b 100644
 --- a/zig/src/core/contract/nvfp4_tile_pending.zig
 +++ b/zig/src/core/contract/nvfp4_tile_pending.zig
 @@ -4,6 +4,10 @@ const registry = @import("registry.zig");
@@ -357,13 +357,19 @@ index 5f9c153..87fddb6 100644
  test "K32 expert tile records require independent compiler measurements on every served SM" {
      for (records) |record| try std.testing.expectEqual(@as(usize, 5), try registry.checkCuda(std.testing.allocator, &.{record}, true));
 diff --git a/zig/src/cuda/experts_tile.zig b/zig/src/cuda/experts_tile.zig
-index 8191357..63f585b 100644
+index 417d7db3..d2f6afa1 100644
 --- a/zig/src/cuda/experts_tile.zig
 +++ b/zig/src/cuda/experts_tile.zig
-@@ -15,33 +15,75 @@ pub fn mode(value: ?[]const u8) !Mode {
-     if (std.mem.eql(u8, v, "2")) return .both;
-     return error.BadPromptExpertTile;
- }
+@@ -1,4 +1,5 @@
+ //! K32 shared expert staging preserves decode dots and scale FMAs; selected only by the Flash Next opt-in.
++const std = @import("std");
+ const Module = @import("module.zig").Module;
+ const Function = @import("module.zig").Function;
+ const Driver = @import("driver.zig").Driver;
+@@ -7,33 +8,74 @@ const launch = @import("launch.zig");
+ const experts = @import("experts.zig");
+ const grouped = @import("grouped.zig");
+ pub const Mode = enum { off, up, both };
 +/// TF_FLASHNEXT_PROMPT_FP4_TC: prompt tiles on the block-scaled FP4 mma (sm_121a), rows quantized to NVFP4 a pass.
 +/// 0 off (W4A16, the exact tiles), 1 gate/up only, 2 gate/up and down. Not bit-exact: an opt-in.
 +pub const Fp4 = enum(u8) { off = 0, up = 1, both = 2 };
@@ -390,7 +396,6 @@ index 8191357..63f585b 100644
 +        return r;
 +    }
 +};
-+
  pub const Tile = struct {
      mod: Module,
      fns: [2]Function,
@@ -440,7 +445,7 @@ index 8191357..63f585b 100644
          if (!t.takes(epi) or (epi == .up and l.relu2)) return error.EpilogueNotBuilt;
          const gate = epi == .up;
          const index: usize = if (gate) 0 else 1;
-@@ -64,6 +106,36 @@ pub const Tile = struct {
+@@ -56,6 +98,36 @@ pub const Tile = struct {
          a.add(skip);
          try launch.launch(t.fns[index], .{ .grid = .{ .x = @intCast(grid) }, .block = .{ .x = 128 }, .shared = shared[index] }, s, &a);
      }
@@ -478,10 +483,10 @@ index 8191357..63f585b 100644
  test {
      _ = @import("experts_tile_test.zig");
 diff --git a/zig/src/cuda/experts_tile_test.zig b/zig/src/cuda/experts_tile_test.zig
-index dd32050..01dc173 100644
+index 6c4237a7..4e82a29d 100644
 --- a/zig/src/cuda/experts_tile_test.zig
 +++ b/zig/src/cuda/experts_tile_test.zig
-@@ -41,25 +41,25 @@ test "K32 expert tile: actual launch preserves every pointer, scalar and ragged
+@@ -34,25 +34,25 @@ test "K32 expert tile: actual launch preserves every pointer, scalar and ragged
      const stream: @import("stream.zig").Stream = .{ .d = &d, .handle = null };
      Mock.calls = 0;
      Mock.failed = false;
@@ -515,18 +520,18 @@ index dd32050..01dc173 100644
      try t.expectEqual(calls + 1, Mock.calls);
  }
 diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
-index fb9721c..8e71f1a 100644
+index a1a56c53..1102342b 100644
 --- a/zig/src/families/flashnext/cuda_batch_kernels.zig
 +++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
-@@ -102,6 +102,7 @@ pub const Kernels = struct {
-     pub fn load(d: *const cuda.Driver) !Kernels {
+@@ -119,6 +119,7 @@ pub const Kernels = struct {
          if (!cuda.kernels.available) return error.BuiltWithoutKernels;
-         const tile_mode = try cuda.experts_tile.mode(if (std.c.getenv("TF_FLASHNEXT_PROMPT_EXPERT_TILE")) |v| std.mem.span(v) else null);
+         // the setting's words 0, 1 and 2 are Mode's off, up and both, in order
+         const tile_mode: cuda.experts_tile.Mode = @fromBackingInt(@intCast(try @import("sys").environment.read(u32, "TF_FLASHNEXT_PROMPT_EXPERT_TILE", 0)));
 +        const fp4_mode = try cuda.experts_tile.fp4Mode(if (std.c.getenv("TF_FLASHNEXT_PROMPT_FP4_TC")) |v| std.mem.span(v) else null);
          var k: Kernels = undefined;
          k.forms = Forms.resolve();
-         k.expert_tile = null;
-@@ -131,7 +132,8 @@ pub const Kernels = struct {
+         k.tfq3 = null;
+@@ -148,7 +149,8 @@ pub const Kernels = struct {
          errdefer k.nvfp4.unload();
          k.fp8 = try cuda.experts.Fp8Experts.load(d, @intCast(sms));
          errdefer k.fp8.unload();
@@ -537,10 +542,10 @@ index fb9721c..8e71f1a 100644
          k.sum = try k.batch.function("fn_sum_slices");
          k.moe_sum = try k.batch.function("fn_moe_sum");
 diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
-index d5fe646..0e4e285 100644
+index 6d917f04..56237fb0 100644
 --- a/zig/src/families/flashnext/cuda_batch_state.zig
 +++ b/zig/src/families/flashnext/cuda_batch_state.zig
-@@ -298,6 +298,10 @@ pub const Scratch = struct {
+@@ -303,6 +303,10 @@ pub const Scratch = struct {
      rank: u64 = 0,
      hist: u64 = 0,
      moe_act: u64 = 0,
@@ -551,7 +556,7 @@ index d5fe646..0e4e285 100644
      shared_gate: u64 = 0,
      shared_up: u64 = 0,
      shared_act: u64 = 0,
-@@ -377,6 +381,11 @@ pub const Scratch = struct {
+@@ -382,6 +386,11 @@ pub const Scratch = struct {
          return @alignCast(std.mem.bytesAsSlice(f32, s.host.?.bytes[hostAt(s.cap)[3]..][0 .. n * (dims / 32) * 4]));
      }
  
@@ -563,16 +568,16 @@ index d5fe646..0e4e285 100644
      /// Bytes `alloc(cap)` takes on the device.
      pub fn bytes(cap: usize, z: Sizes) usize {
          const head_rows = z.head_rows;
-@@ -396,6 +405,7 @@ pub const Scratch = struct {
+@@ -401,6 +410,7 @@ pub const Scratch = struct {
          n += cap * (experts_n + 1) * 4 + pairs * 4 * 2 + pairs * 4 + items * 3 * 4 + 8 + pairs * 4 + nblk * (experts_n + 1) * 4 + pairs * 4;
-         n += cap * moe_w * 6 + cap * dims * 4;
-         n += pairs * moe_w * 2 + pairs * dims * 4 + cap * dims * 2;
+         n += cap * z.shared * 6 + cap * dims * 4;
+         n += pairs * moe_w * 2 + (pairs + z.slots) * dims * 4 + cap * dims * 2;
 +        if (cuda.experts_tile.fp4Env() != .off) n += fp4Rows(cap) / 2 + fp4Rows(cap) / 16 + @max(cap, pairs) * 4;
          n += cap * dims * 2 + cap * (dims / 32) * 4 + cap * wide * 2 + cap * dims * 2 + 4 * cap * dims * 4;
          n += cap * wide * 2 * 2 + cap * streams * 4 + vocab * 2 + head_rows * vocab + half * 4 + 4096;
-         n += cap * dims * 4 + cap * pocket_stride * 4;
-@@ -471,6 +481,12 @@ pub const Scratch = struct {
-         s.shared_act = try s.add(gpa, d, cap * moe_w * 2);
+         n += (cap + 1) * dims * 4 + cap * pocket_stride * 4;
+@@ -476,6 +486,12 @@ pub const Scratch = struct {
+         s.shared_act = try s.add(gpa, d, cap * z.shared * 2);
          s.shared_out = try s.add(gpa, d, cap * dims * 4);
          s.moe_act = try s.add(gpa, d, pairs * moe_w * 2);
 +        if (cuda.experts_tile.fp4Env() != .off) {
@@ -581,14 +586,14 @@ index d5fe646..0e4e285 100644
 +            s.fp4_scales = try s.add(gpa, d, r4 / 16);
 +            s.fp4_rowfac = try s.add(gpa, d, @max(cap, pairs) * 4);
 +        }
-         s.y = try s.add(gpa, d, pairs * dims * 4);
+         s.y = try s.add(gpa, d, (pairs + z.slots) * dims * 4); // a spare row: the exchange's odd-row pad
          s.branch = try s.add(gpa, d, cap * dims * 2);
-         s.moe_f32 = try s.add(gpa, d, cap * dims * 4);
+         s.moe_f32 = try s.add(gpa, d, (cap + 1) * dims * 4);
 diff --git a/zig/src/families/flashnext/cuda_disk.zig b/zig/src/families/flashnext/cuda_disk.zig
-index 9aec5bb..dbc8526 100644
+index 21ac1065..7965ca29 100644
 --- a/zig/src/families/flashnext/cuda_disk.zig
 +++ b/zig/src/families/flashnext/cuda_disk.zig
-@@ -166,6 +166,7 @@ pub fn policyOf(c: anytype) [13]u64 {
+@@ -129,6 +129,7 @@ pub fn policyOf(c: anytype) [13]u64 {
      grids.update(std.mem.asBytes(&k.nvfp4.resident));
      grids.update(std.mem.asBytes(&k.fp8.resident));
      if (k.expert_tile) |x| grids.update(std.mem.asBytes(&x.resident));
@@ -597,26 +602,26 @@ index 9aec5bb..dbc8526 100644
      grids.update(std.mem.asBytes(&f.mx_min_n)); // TF_FLASHNEXT_PROMPT_MX128: the MXFP8 projections on the relaxed prompt tile
      if (f.shared_mx) grids.update("shared_mx"); // TF_FLASHNEXT_PROMPT_SHARED_MX; off leaves the key as it was
 diff --git a/zig/src/families/flashnext/cuda_moe_native.zig b/zig/src/families/flashnext/cuda_moe_native.zig
-index d6b58e3..c6dbcd0 100644
+index 9db6a920..c4465342 100644
 --- a/zig/src/families/flashnext/cuda_moe_native.zig
 +++ b/zig/src/families/flashnext/cuda_moe_native.zig
-@@ -26,8 +26,9 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
+@@ -61,8 +61,9 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
              const pt = nvfp4_tile.size(self.k, n);
              try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
              const items = cuda.grouped.maxItems(pairs, e, pt);
--            try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = slots }, owned.view(), plan, s.moe_act, items, skip);
+-            try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
 -            try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
 +            const q4: cuda.experts_tile.Rows4 = .{ .codes = s.fp4_codes, .scales = s.fp4_scales, .rowfac = s.fp4_rowfac };
-+            try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = slots }, owned.view(), plan, s.moe_act, items, skip, q4.withRows(n));
++            try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip, q4.withRows(n));
 +            try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip, q4.withRows(pairs));
          },
-         .fp8g => try fp8(self.k, self.stream, s.picks, s.mixed, owned.view(), plan, pairs, n, s.y, s.moe_act),
+         .fp8g => try fp8(self.k, self.stream, s.picks, s.mixed, owned.view(), plan, pairs, n, s.y, s.moe_act, s.slots),
          else => return error.UnsupportedQuantization,
 diff --git a/zig/src/families/flashnext/cuda_nvfp4_tile.zig b/zig/src/families/flashnext/cuda_nvfp4_tile.zig
-index 075b30e..c2098d5 100644
+index 3c513a81..a5a35bbb 100644
 --- a/zig/src/families/flashnext/cuda_nvfp4_tile.zig
 +++ b/zig/src/families/flashnext/cuda_nvfp4_tile.zig
-@@ -14,8 +14,12 @@ pub fn size(k: anytype, n: usize) usize {
+@@ -15,8 +15,12 @@ pub fn size(k: anytype, n: usize) usize {
  }
  
  /// Prompt tiles may select the K32 pipeline; decode calls take the decode form in equal waves; same bits.
@@ -632,7 +637,7 @@ index 075b30e..c2098d5 100644
      return launch(&k.nvfp4, s, epi, in, l, p, out, items, skip);
  }
 diff --git a/zig/src/families/flashnext/cuda_nvfp4_tile_test.zig b/zig/src/families/flashnext/cuda_nvfp4_tile_test.zig
-index 6cbf5df..b1bc02a 100644
+index 6cbf5df1..b1bc02a9 100644
 --- a/zig/src/families/flashnext/cuda_nvfp4_tile_test.zig
 +++ b/zig/src/families/flashnext/cuda_nvfp4_tile_test.zig
 @@ -33,29 +33,29 @@ test "K32 family dispatch: flag off, decode and up-only fallback keep the actual
@@ -671,3 +676,53 @@ index 6cbf5df..b1bc02a 100644
          try t.expectEqual(id, Mock.selected);
          try t.expectEqualSlices(u64, &baseline_up, &Mock.args);
          try t.expectEqual(@as(u32, 128), Mock.threads);
+diff --git a/zig/tests/cuda/contract_nvfp4_fact.zig b/zig/tests/cuda/contract_nvfp4_fact.zig
+index 1e142110..aeb0347f 100644
+--- a/zig/tests/cuda/contract_nvfp4_fact.zig
++++ b/zig/tests/cuda/contract_nvfp4_fact.zig
+@@ -444,7 +444,7 @@ pub const Experts = struct {
+         } else if (fact and self.kind == .control) {
+             try self.k.runPrompt(self.rig.s, epi, in, self.layer(), self.wide, out, grouped.maxItems(self.pairs(), experts, cuda.experts.promptTile(.nvfp4)), -1);
+         } else if (fact and self.tile != null) {
+-            try self.tile.?.run(self.rig.s, epi, in, self.layer(), self.wide, out, grouped.maxItems(self.pairs(), experts, cuda.experts.promptTile(.nvfp4)), -1);
++            try self.tile.?.run(self.rig.s, epi, in, self.layer(), self.wide, out, grouped.maxItems(self.pairs(), experts, cuda.experts.promptTile(.nvfp4)), -1, .{});
+         } else if (fact) {
+             try self.k.runFact(self.rig.s, epi, in, self.layer(), self.wide, out, grouped.maxItems(self.pairs(), experts, cuda.experts.promptTile(.nvfp4)), -1);
+         } else try self.k.run(self.rig.s, epi, in, self.layer(), self.plan, out, items, -1);
+diff --git a/zig/tests/cuda/contract_nvfp4_tile.zig b/zig/tests/cuda/contract_nvfp4_tile.zig
+index aea59f3b..28e60252 100644
+--- a/zig/tests/cuda/contract_nvfp4_tile.zig
++++ b/zig/tests/cuda/contract_nvfp4_tile.zig
+@@ -21,7 +21,7 @@ pub const Group = struct {
+         errdefer self.four.unload();
+         self.one = try cuda.experts.Nvfp4Experts.loadWarps(gpu.d, sms, 1);
+         errdefer self.one.unload();
+-        self.tile = try cuda.experts_tile.Tile.load(gpu.d, sms, .both);
++        self.tile = try cuda.experts_tile.Tile.load(gpu.d, sms, .both, .off);
+         errdefer self.tile.unload();
+         self.b32 = try cuda.experts32.Nvfp4b32Experts.load(gpu.d, sms, .e2m1);
+         errdefer self.b32.unload();
+diff --git a/zig/tests/cuda/nvfp4_fact_tests.zig b/zig/tests/cuda/nvfp4_fact_tests.zig
+index d120eac3..3336dced 100644
+--- a/zig/tests/cuda/nvfp4_fact_tests.zig
++++ b/zig/tests/cuda/nvfp4_fact_tests.zig
+@@ -102,7 +102,7 @@ pub fn run(gpu: check.Gpu) !void {
+     const router = try cuda.grouped.Router.resolve(mod);
+     var kernels = try fx.load(gpu.d, @intCast(try gpu.ctx.attribute(.multiprocessor_count)));
+     defer kernels.unload();
+-    var tile_k = try cuda.experts_tile.Tile.load(gpu.d, @intCast(try gpu.ctx.attribute(.multiprocessor_count)), .both);
++    var tile_k = try cuda.experts_tile.Tile.load(gpu.d, @intCast(try gpu.ctx.attribute(.multiprocessor_count)), .both, .off);
+     defer tile_k.unload();
+     const act = [3]u64{ try r.out(pairs_most * width * 2), try r.out(pairs_most * width * 2), try r.out(pairs_most * width * 2) };
+     const out = [3]u64{ try r.out(pairs_most * d * 4), try r.out(pairs_most * d * 4), try r.out(pairs_most * d * 4) };
+@@ -116,8 +116,8 @@ pub fn run(gpu: check.Gpu) !void {
+             const items = cuda.grouped.maxItems(pairs, experts + 1, t);
+             try router.route(r.s, dp, pairs, experts + 1, t, plan);
+             if (form == 2) {
+-                try tile_k.run(r.s, .up, .{ .x = dx, .stride = d, .slots = slots }, owned.view(), plan, act[form], items, experts);
+-                try tile_k.run(r.s, .down_f32, .{ .x = act[form], .stride = width }, owned.view(), plan, out[form], items, experts);
++                try tile_k.run(r.s, .up, .{ .x = dx, .stride = d, .slots = slots }, owned.view(), plan, act[form], items, experts, .{});
++                try tile_k.run(r.s, .down_f32, .{ .x = act[form], .stride = width }, owned.view(), plan, out[form], items, experts, .{});
+             } else {
+                 const f = if (form == 0) &fx.run else &fx.runFact;
+                 try f(&kernels, r.s, .up, .{ .x = dx, .stride = d, .slots = slots }, owned.view(), plan, act[form], items, experts);

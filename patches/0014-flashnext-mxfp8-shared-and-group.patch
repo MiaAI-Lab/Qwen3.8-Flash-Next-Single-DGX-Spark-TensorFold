@@ -1,0 +1,262 @@
+diff --git a/zig/kernels/cuda/qmmf.cu b/zig/kernels/cuda/qmmf.cu
+index 1f58b4d5..ea3ded79 100644
+--- a/zig/kernels/cuda/qmmf.cu
++++ b/zig/kernels/cuda/qmmf.cu
+@@ -402,6 +402,10 @@ TF_QMMF_GROUP_ENTRY(tf_qmmf_group_fp4, FP4, 64, false)
+ TF_QMMF_GROUP_ENTRY(tf_qmmf_group_fp4_c, FP4, 64, true)
+ TF_QMMF_GROUP_ENTRY(tf_qmmf_group_fp8, FP8, 64, false)
+ TF_QMMF_GROUP_ENTRY(tf_qmmf_group_fp8_c, FP8, 64, true)
++TF_QMMF_GROUP_ENTRY(tf_qmmf_group_mxfp8, MXFP8, 64, false)
++TF_QMMF_GROUP_ENTRY(tf_qmmf_group_mxfp8_c, MXFP8, 64, true)
++TF_QMMF_GROUP_ENTRY(tf_qmmf_group_mxfp8_half, MXFP8, 32, false)
++TF_QMMF_GROUP_ENTRY(tf_qmmf_group_mxfp8_half_c, MXFP8, 32, true)
+ TF_QMMF_GROUP_ENTRY(tf_qmmf_group_bf16, BF16, 64, false)
+ TF_QMMF_GROUP_ENTRY(tf_qmmf_group_bf16_c, BF16, 64, true)
+ TF_QMMF_GROUP_ENTRY(tf_qmmf_group_bf16_half, BF16, 32, false)
+@@ -421,7 +425,7 @@ template __global__ void reduce_kernel<false>(const float* __restrict__, void* _
+ template <int BM, int BN, int WM, int WN, int STAGES, bool F32>
+ __device__ __forceinline__ void prompt_mx_body(
+         const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,
+-        float scale, void* __restrict__ out, int M, int N, int K, int npad, int ldx, int group) {
++        float scale, void* __restrict__ out, int M, int N, int K, int npad, int ldx, int group, int ldy) {
+     using T = Tile<MXFP8, BM, BN, WM, WN, STAGES>;
+     extern __shared__ __align__(128) unsigned char buf[];
+     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+@@ -519,12 +523,12 @@ __device__ __forceinline__ void prompt_mx_body(
+                 if (row >= M) continue;
+                 const float v0 = acc[i][j][2 * h] * scale, v1 = acc[i][j][2 * h + 1] * scale;
+                 if (F32) {
+-                    float* dst = reinterpret_cast<float*>(out) + static_cast<size_t>(row) * N + col;
++                    float* dst = reinterpret_cast<float*>(out) + static_cast<size_t>(row) * ldy + col;
+                     if (col < N) dst[0] = v0;
+                     if (col + 1 < N) dst[1] = v1;
+                 } else {
+-                    __nv_bfloat16* dst = reinterpret_cast<__nv_bfloat16*>(out) + static_cast<size_t>(row) * N + col;
+-                    if (col + 1 < N && (N & 1) == 0)
++                    __nv_bfloat16* dst = reinterpret_cast<__nv_bfloat16*>(out) + static_cast<size_t>(row) * ldy + col;
++                    if (col + 1 < N && (N & 1) == 0 && (ldy & 1) == 0)
+                         *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(v0, v1);
+                     else {
+                         if (col < N) dst[0] = __float2bfloat16_rn(v0);
+@@ -540,8 +544,8 @@ __device__ __forceinline__ void prompt_mx_body(
+ #define TF_PROMPT_MX(FN, BM, BN, WM, WN, ST, F32, MINB)                                                                \
+     extern "C" __global__ void __launch_bounds__(WM * WN * 32, MINB) FN(                                             \
+         const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,     \
+-        float scale, void* __restrict__ out, int M, int N, int K, int npad, int ldx, int group) {                      \
+-        tf_qmmf::prompt_mx_body<BM, BN, WM, WN, ST, F32>(x, w, bs, scale, out, M, N, K, npad, ldx, group);            \
++        float scale, void* __restrict__ out, int M, int N, int K, int npad, int ldx, int group, int ldy) {             \
++        tf_qmmf::prompt_mx_body<BM, BN, WM, WN, ST, F32>(x, w, bs, scale, out, M, N, K, npad, ldx, group, ldy);       \
+     }
+ 
+ // Names the Zig launcher loads (qmmf.zig Lane.prompt_mx): block rows x columns, warps, stages, bf16 or fp32 out, blocks an SM.
+diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
+index 8bcf0caa..0fd07cff 100644
+--- a/zig/src/cuda/qmmf.zig
++++ b/zig/src/cuda/qmmf.zig
+@@ -339,13 +339,22 @@ pub const Lane = struct {
+     /// y [m, n] = x times an MXFP8 weight on the 128 x 128 prompt tile whose block scales ride in the B fragment: one fp32
+     /// chain over K, no K slices, written as `out` says. Not the exact kernels' bits (takesPromptMx gates it).
+     pub fn matmulPromptMx(l: Lane, s: Stream, x: u64, ldx: usize, m: usize, w: Weight, y: u64, out: Out) !void {
+-        return l.matmulPromptMxTile(s, x, ldx, m, w, y, out, m <= prompt_mx_small_rows);
++        return l.matmulPromptMxTileStrided(s, x, ldx, m, w, y, w.n, out, m <= prompt_mx_small_rows);
++    }
++
++    /// matmulPromptMx writing rows `ldy` elements apart (shared_expert down_proj straight into its MoE slot).
++    pub fn matmulPromptMxStrided(l: Lane, s: Stream, x: u64, ldx: usize, m: usize, w: Weight, y: u64, ldy: usize, out: Out) !void {
++        return l.matmulPromptMxTileStrided(s, x, ldx, m, w, y, ldy, out, m <= prompt_mx_small_rows);
+     }
+ 
+     /// matmulPromptMx on the 128 x 128 tile or (`small`) its 64 x 64 form: the same bits either way.
+     pub fn matmulPromptMxTile(l: Lane, s: Stream, x: u64, ldx: usize, m: usize, w: Weight, y: u64, out: Out, small: bool) !void {
++        return l.matmulPromptMxTileStrided(s, x, ldx, m, w, y, w.n, out, small);
++    }
++
++    pub fn matmulPromptMxTileStrided(l: Lane, s: Stream, x: u64, ldx: usize, m: usize, w: Weight, y: u64, ldy: usize, out: Out, small: bool) !void {
+         const fns = l.prompt_mx orelse return error.PromptTileUnavailable;
+-        if (w.mode != .mxfp8) return error.PromptTileUnavailable;
++        if (w.mode != .mxfp8 or ldy < w.n) return error.PromptTileUnavailable;
+         const tile: usize = if (small) 64 else 128;
+         const rows_t = (m + tile - 1) / tile;
+         const band = @max(1, @min(rows_t, (12 << 20) / (tile * w.k * 2)));
+@@ -361,6 +370,7 @@ pub const Lane = struct {
+         args.add(@as(i32, @intCast(w.npad)));
+         args.add(@as(i32, @intCast(if (m == 1) w.k else ldx)));
+         args.add(@as(i32, @intCast(band)));
++        args.add(@as(i32, @intCast(ldy)));
+         try launch_.launch(fns[@backingInt(out)][@intFromBool(small)], .{
+             .grid = .{ .x = @intCast(rows_t * ((w.n + tile - 1) / tile)), .y = 1, .z = 1 },
+             .block = .{ .x = if (small) 128 else 256, .y = 1, .z = 1 },
+diff --git a/zig/src/cuda/qmmf_group.zig b/zig/src/cuda/qmmf_group.zig
+index 65cc9a46..17bc4a40 100644
+--- a/zig/src/cuda/qmmf_group.zig
++++ b/zig/src/cuda/qmmf_group.zig
+@@ -18,20 +18,24 @@ comptime {
+ }
+ 
+ /// The instance a group takes: its mode and column tile (64, or the 32-column half tile).
+-pub const Kind = enum { fp4, fp8, bf16, bf16_half };
+-const kinds = [4]Kind{ .fp4, .fp8, .bf16, .bf16_half };
++pub const Kind = enum { fp4, fp8, bf16, bf16_half, mxfp8, mxfp8_half };
++const kinds = [6]Kind{ .fp4, .fp8, .bf16, .bf16_half, .mxfp8, .mxfp8_half };
+ 
+-const symbols = [4][2][:0]const u8{
++const symbols = [6][2][:0]const u8{
+     .{ "tf_qmmf_group_fp4", "tf_qmmf_group_fp4_c" },
+     .{ "tf_qmmf_group_fp8", "tf_qmmf_group_fp8_c" },
+     .{ "tf_qmmf_group_bf16", "tf_qmmf_group_bf16_c" },
+     .{ "tf_qmmf_group_bf16_half", "tf_qmmf_group_bf16_half_c" },
++    .{ "tf_qmmf_group_mxfp8", "tf_qmmf_group_mxfp8_c" },
++    .{ "tf_qmmf_group_mxfp8_half", "tf_qmmf_group_mxfp8_half_c" },
+ };
+ 
+ fn shared(kind: Kind) u32 {
+     return switch (kind) {
+         .fp4 => q.sharedBytes(.fp4, 16),
+         .fp8 => q.sharedBytes(.fp8, 16),
++        .mxfp8 => q.sharedBytes(.mxfp8, 16),
++        .mxfp8_half => q.halfShared(.mxfp8),
+         .bf16 => q.sharedBytes(.bf16, 16),
+         .bf16_half => q.halfShared(.bf16),
+     };
+@@ -43,15 +47,16 @@ pub const Shape = struct { kind: Kind, cluster: u32, blocks: u32, segs: Segs };
+ /// The grouped launch of `ws` into `outs` over `m` rows, or null where any projection's own launch differs in form.
+ pub fn plan(l: q.Lane, ws: []const q.Weight, outs: []const u64, m: usize) ?Shape {
+     if (ws.len < 2 or ws.len > most or ws.len != outs.len or m == 0 or m > max_rows) return null;
+-    if (!l.clusters or l.fuse_split_n != 0) return null; // pre-sm_90 slices meet in reduce_kernel; fused calls differ
++    if (!l.clusters) return null; // pre-sm_90 slices meet in reduce_kernel
+     const mode = ws[0].mode;
+-    if (mode != .fp4 and mode != .fp8 and mode != .bf16) return null;
++    if (mode != .fp4 and mode != .fp8 and mode != .mxfp8 and mode != .bf16) return null;
+     var half: ?bool = null;
+     var widest: u32 = 1;
+     for (ws, 0..) |w, i| {
+         if (w.mode != mode or w.k != ws[0].k or w.k % q.group != 0 or w.n == 0) return null;
+         for (outs[i + 1 ..]) |o| if (o == outs[i]) return null;
+         const p = q.planFor(m, w, l.clusters);
++        if (l.fuse_split_n != 0 and w.n >= l.fuse_split_n) return null;
+         if (p.bm != 16 or p.fused or p.reduce or p.cluster != (p.sk > 1) or l.usesPrompt(m, w)) return null;
+         // matmulOut's own choice: half tiles for small BF16 grids
+         const h = q.halfModeIndex(w.mode) != null and ((w.n + 63) / 64) * p.sk < l.half_below;
+@@ -71,6 +76,7 @@ pub fn plan(l: q.Lane, ws: []const q.Weight, outs: []const u64, m: usize) ?Shape
+     const kind: Kind = switch (mode) {
+         .fp4 => .fp4,
+         .fp8 => .fp8,
++        .mxfp8 => if (half.?) .mxfp8_half else .mxfp8,
+         else => if (half.?) .bf16_half else .bf16,
+     };
+     return .{ .kind = kind, .cluster = widest, .blocks = first, .segs = segs };
+@@ -78,7 +84,7 @@ pub fn plan(l: q.Lane, ws: []const q.Weight, outs: []const u64, m: usize) ?Shape
+ 
+ /// The grouped instances, from the lane's module.
+ pub const Group = struct {
+-    fns: [4][2]Function,
++    fns: [6][2]Function,
+ 
+     pub fn load(l: *const q.Lane) !Group {
+         var g: Group = undefined;
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index c9879e65..808bee80 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -89,6 +89,8 @@ pub const Kernels = struct {
+     tiles: tk.TileKernels,
+     /// qmmf's lane, BF16 projections from qmmf.prompt_rows rows on its 128-row tile (TF_FLASHNEXT_PROMPT_BF16=0: off).
+     native_lane: cuda.qmmf.Lane,
++    /// Same-input decode projections in one qmmf launch (shared_expert gate + up).
++    native_group: cuda.qmmf_group.Group,
+     nvfp4: cuda.experts.Nvfp4Experts,
+     /// Block-FP8 routed experts (the MTP head of NVIDIA's NVFP4 checkpoint; cuda_moe_native.zig).
+     fp8: cuda.experts.Fp8Experts,
+@@ -147,6 +149,7 @@ pub const Kernels = struct {
+         k.moe = try cuda.experts.RowsExperts.resolve(k.rows);
+         k.native_lane = try cuda.qmmf.Lane.load(d, (try d.currentCapability()) / 10); // the current device: its tiles
+         errdefer k.native_lane.unload();
++        k.native_group = try cuda.qmmf_group.Group.load(&k.native_lane);
+         const bf16 = try @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_BF16", true);
+         if (bf16) try k.native_lane.loadPrompt(d); // the shapes qmmf-prompt-bench times
+         try k.native_lane.loadPromptMx(k.forms.mx_min_n); // prompt passes only (nativeMatmulFor)
+diff --git a/zig/src/families/flashnext/cuda_batch_side.zig b/zig/src/families/flashnext/cuda_batch_side.zig
+index 7260f119..e848f7ac 100644
+--- a/zig/src/families/flashnext/cuda_batch_side.zig
++++ b/zig/src/families/flashnext/cuda_batch_side.zig
+@@ -32,26 +32,48 @@ pub const Side = struct {
+     }
+ };
+ 
++fn isPrompt(pass: anytype) bool {
++    const T = @TypeOf(pass);
++    const S = if (@typeInfo(T) == .pointer) @typeInfo(T).pointer.child else T;
++    return if (@hasField(S, "hooks")) pass.hooks.prompt else false;
++}
++
+ /// The shared expert over the pass's `n` rows on `st`: gate and up from the MoE input, SwiGLU, down, into y's slot.
+ pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize) !void {
+     const s = pass.s;
+     const glue = pass.tri.own orelse return error.NativeGlueRequired;
+-    const is_prompt = if (@hasField(@TypeOf(pass.*), "hooks")) pass.hooks.prompt else false;
+-    try pass.k.sharedMatmul(is_prompt, st, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
+-    try pass.k.sharedMatmul(is_prompt, st, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
++    const is_prompt = isPrompt(pass);
++    const w_gate = native.shared[0].native.?;
++    const w_up = native.shared[1].native.?;
++    if (!is_prompt) if (cuda.qmmf_group.plan(pass.k.native_lane, &.{ w_gate, w_up }, &.{ s.shared_gate, s.shared_up }, n)) |sh| {
++        try pass.k.native_group.launch(st, s.mixed, n, dims, sh, pass.k.native_lane.pdl);
++        try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, native.shared_width);
++        return down(pass, st, s.shared_act, native, n);
++    };
++    const relaxed = is_prompt and (pass.k.forms.shared_mx or pass.k.native_lane.takesPromptMx(w_gate));
++    try pass.k.sharedMatmul(relaxed, st, s.mixed, dims, n, w_gate, s.shared_gate, s.native_part, .bf16);
++    try pass.k.sharedMatmul(relaxed, st, s.mixed, dims, n, w_up, s.shared_up, s.native_part, .bf16);
+     try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, native.shared_width);
+     try down(pass, st, s.shared_act, native, n);
+ }
+ 
++fn isSlotsB16(pass: anytype) bool {
++    const T = @TypeOf(pass);
++    const S = if (@typeInfo(T) == .pointer) @typeInfo(T).pointer.child else T;
++    return if (@hasField(S, "slots_b16")) pass.slots_b16 else false;
++}
++
+ /// The whole shared down into y's slot at any eligible rows (faster than the prompt tile and scatter); else scatter.
+ pub fn down(pass: anytype, st: cuda.Stream, input: u64, native: anytype, n: usize) !void {
+     const s = pass.s;
+     const w = native.shared[2].native.?;
+-    if (pass.slots_b16) return pass.k.native_lane.matmulBf16Strided(st, input, native.shared_width, n, w, s.y + (s.slots - 1) * dims * 2, s.slots * dims);
++    if (isSlotsB16(pass)) return pass.k.native_lane.matmulBf16Strided(st, input, native.shared_width, n, w, s.y + (s.slots - 1) * dims * 2, s.slots * dims);
++    const is_prompt = isPrompt(pass);
++    if (is_prompt and w.n == dims and (pass.k.native_lane.takesPromptMx(w) or (pass.k.forms.shared_mx and pass.k.native_lane.prompt_mx != null and w.mode == .mxfp8)))
++        return pass.k.native_lane.matmulPromptMxStrided(st, input, native.shared_width, n, w, s.y + (s.slots - 1) * dims * 4, s.slots * dims, .f32);
+     if (w.n == dims and cuda.qmmf_shared.eligible(pass.k.native_lane, n, w, native.shared_width, s.slots * dims))
+         return pass.k.native_lane.matmulF32Strided(st, input, native.shared_width, n, w, s.y + (s.slots - 1) * dims * 4, s.slots * dims);
+     const glue = pass.tri.own orelse return error.NativeGlueRequired;
+-    const is_prompt = if (@hasField(@TypeOf(pass.*), "hooks")) pass.hooks.prompt else false;
+     try pass.k.sharedMatmul(is_prompt, st, input, native.shared_width, n, w, s.shared_out, s.native_part, .f32);
+     try glue.sharedScatter(st, s.shared_out, s.y, n, dims, s.slots);
+ }
+diff --git a/zig/src/families/flashnext/cuda_shared_split.zig b/zig/src/families/flashnext/cuda_shared_split.zig
+index 58bce438..91b259f8 100644
+--- a/zig/src/families/flashnext/cuda_shared_split.zig
++++ b/zig/src/families/flashnext/cuda_shared_split.zig
+@@ -9,11 +9,18 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize) !void {
+     const dims = wt.dims;
+     const glue = self.tri.own orelse return error.NativeGlueRequired;
+     const width = if (native.split_shared) native.shared_width / 2 else native.shared_width;
+-    // a whole (unsplit) shared expert's prompt rows may take the relaxed MXFP8 tile (TF_FLASHNEXT_PROMPT_SHARED_MX)
++    // a whole (unsplit) shared expert's prompt rows may take the relaxed MXFP8 tile (TF_FLASHNEXT_PROMPT_SHARED_MX or PROMPT_MX128 <= width)
+     const is_prompt = if (@hasField(@TypeOf(self.*), "hooks")) self.hooks.prompt else false;
+-    const relaxed = !native.split_shared and self.k.forms.shared_mx and is_prompt;
+-    try self.k.sharedMatmul(relaxed, self.stream, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
+-    try self.k.sharedMatmul(relaxed, self.stream, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
++    const w_gate = native.shared[0].native.?;
++    const w_up = native.shared[1].native.?;
++    const relaxed = !native.split_shared and is_prompt and (self.k.forms.shared_mx or self.k.native_lane.takesPromptMx(w_gate));
++    if (relaxed and self.k.native_lane.prompt_mx != null and w_gate.mode == .mxfp8) {
++        try self.k.native_lane.matmulPromptMx(self.stream, s.mixed, dims, n, w_gate, s.shared_gate, .bf16);
++        try self.k.native_lane.matmulPromptMx(self.stream, s.mixed, dims, n, w_up, s.shared_up, .bf16);
++    } else {
++        try self.k.sharedMatmul(relaxed, self.stream, s.mixed, dims, n, w_gate, s.shared_gate, s.native_part, .bf16);
++        try self.k.sharedMatmul(relaxed, self.stream, s.mixed, dims, n, w_up, s.shared_up, s.native_part, .bf16);
++    }
+     try glue.sharedSwiGLU(self.stream, s.shared_gate, s.shared_up, s.shared_act, n, width);
+     var input = s.shared_act;
+     if (native.split_shared) {

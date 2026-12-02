@@ -1,9 +1,182 @@
 # Changelog
 
-Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:v1.2.7-93a2e93`, built by
-`scripts/prepare.sh` from TensorFold v1.2.7 (`93a2e93e`) plus `patches/` (0001 to 0013).
+Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:v1.3.8-fb00ac3`, built by
+`scripts/prepare.sh` from TensorFold v1.3.8 (`fb00ac31`) plus `patches/` (0002 to 0015).
 
 ## Unreleased
+
+**2026-12-02: TensorFold v1.3.7 to v1.3.8 (`fb00ac31`): same replies, all 14 patches (`0002`–`0015`) still apply.**
+- `TF_REF`, the release archive (`libtfgrammar.so`, SHA-256 `908d5444…`, the release's own `.sha256`) and the image tag (`tensorfold-qwen38:v1.3.8-fb00ac3`)
+  move to v1.3.8. Zig 0.17.0 and FFmpeg 9.0.2 are unchanged. Flash Next on CUDA still has no YaRN, no fp8 KV, no video path, and none of `0006`–`0015` were upstreamed, so all 14 patches (`0002`–`0015`) remain active.
+- 9 of the 14 patches (`0002`–`0006`, `0009`–`0011`, `0013`) apply unchanged with zero offset on `fb00ac31`. `0007` adds `= null` default to `Engine.head2` for v1.3.8's struct-default engine init guard; `0008` drops `experts_tile.mode` (removed upstream) and keeps `const std = @import("std")` for `fp4Mode`/`fp4Env`; `0012` and `0014` refresh context to zero offset; `0015` updates `environment_flashnext_test.zig`'s strict-env counts (`69` settings: `47` switches, `13` integers, `3` reals, `6` structured) alongside v1.3.8's 5 new `TF_FLASHNEXT_*` sampling settings.
+- Full default-recipe check on v1.3.8 + `0002`–`0015` (2026-12-02, one Spark, `./start.sh restart` defaults: `VISION=1`, `CONTEXT=262144`, `PARALLEL=5`, `fp8` KV, `VIDEO=0`, patches `4c214d959835`): `zig build test-cuda-host` (0 failed), `zig build compile-cuda-tests`, `zig build check-native-cuda-host`, full `scripts/prepare.sh` image build (`fatbins native video`), `scripts/harden.sh` boot gate, load in 60.5 s with window self-check (1,176/1,176 widths 1–48), `exact.py` (538 drafts accepted, every reply hash bit-identical to v1.3.7), `exact.py --pad 3000` (555 drafts accepted, every reply hash bit-identical to v1.3.7), `toolcheck.py` 3/3, `visioncheck.py` OK, `prompt_reuse.py 30000` (cold 31,557 tokens in 11.39 s, follow-ups worst 99.3% in 0.32–0.33 s), 200k `needle.py` (199,730 tokens, needle at 60%, prefill **81.02 s**, found yes), `context_boundary.py --context 262144` (16 checks), and full `bench_streams.py` (prose 1..5: **62.2 / 121.0 / 172.5 / 218.6 / 253.9** tok/s; code 1..5: **53.4 / 102.9 / 148.1 / 188.9 / 224.8** tok/s; prefill 4k/8k/16k/31k/63k/126k: **2,750 / 2,912 / 2,947 / 2,906 / 2,830 / 2,699** tok/s), all passing.
+
+**2026-12-01: Rebase `main`'s patches `0006`–`0013` and `CHECKPOINT=int4` refusal onto TensorFold v1.3.7 (`b3366549`) alongside Spark stack (`0014`–`0015`).**
+- All eight newly landed optimization patches from `main` (`0006` HC upmix + strided shared down, `0007` exact two-stage verify `lm_head`, `0008` opt-in W4A4 FP4 TC MoE, `0009` raw-fp8 prompt attention with native `sm_121a` `e4m3x2->bf16x2`, `0010` opt-in tensor-core QSA scores, `0011` opt-in WY DeltaNet prefill, `0012` async PLE hints + `TF_FLASHNEXT_TABLE_WARM=1`, `0013` opt-in bf16 MoE slots) are rebased cleanly onto TensorFold `v1.3.7` (zero offset; `0007` composes with `v1.3.7`'s batched `cuda_draw_batch.drawsMany`; `0006`/`0013` rename `TF_SHARED_DOWN_MX*`'s macro param so `v1.3.7`'s PDL scanner stays clean).
+- Our Spark optimization patches (`0014` grouped MXFP8 shared_expert gate+up + strided `prompt_mx`, deduplicated against `0006`/`0013`; `0015` BF16 scale-folded NVFP4 prompt experts `TF_FLASHNEXT_PROMPT_EXPERT_FAST=1`, `TF_FLASHNEXT_PDL=1`, and strict `environment.zig` registration for all 14 new `TF_FLASHNEXT_*` settings) layer cleanly on top.
+- `start.sh` carries `main`'s `CHECKPOINT=int4` refusal (#98, updated for TensorFold 1.3.7) and `tools/test_int4_refused.py`.
+- Full default-recipe check on merged `v1.3.7` + `0002`–`0015` (2026-12-01, one Spark, `./start.sh restart` defaults: `VISION=1`, `CONTEXT=262144`, `PARALLEL=5`, `fp8` KV, `VIDEO=0`, patches `465eca687dee`): `zig build test-cuda-host` (524/524 steps, 0 failed), `zig build compile-cuda-tests`, full `scripts/prepare.sh` image build (`fatbins native video`), `scripts/harden.sh` boot gate, window self-check (1,176/1,176 widths 1–48), `exact.py` (538 drafts accepted, every reply hash bit-identical to pre-merge `v1.3.7`), `exact.py --pad 3000` (555 drafts accepted, every reply hash bit-identical to pre-merge `v1.3.7`), `toolcheck.py` 3/3, `visioncheck.py` OK, `prompt_reuse.py 30000` (cold 31,557 tokens in 11.37 s, follow-ups worst 99.3% in 0.32–0.35 s), 200k `needle.py` (199,730 tokens, needle at 60%, prefill **80.98 s**, found yes), `context_boundary.py --context 262144` (16 checks), and full `bench_streams.py` (prose 1..5: **62.2 / 121.2 / 172.3 / 218.2 / 253.1** tok/s; code 1..5: **53.3 / 102.9 / 147.8 / 188.5 / 224.6** tok/s; prefill 4k/8k/16k/31k/63k/126k: **2,733 / 2,913 / 2,961 / 2,911 / 2,835 / 2,705** tok/s), all passing.
+
+**2026-11-28: TensorFold v1.3.6 to v1.3.7 (`b3366549`, 355 commits): upstream fixes `TF_FLASHNEXT_PREFILL_MTP_LEAN` (#5358 / #5332), patch `0006` retired.**
+- `TF_REF`, the release archive (`libtfgrammar.so`, SHA-256 `9487e83d…`, the release's own `.sha256`) and the image tag (`tensorfold-qwen38:v1.3.7-b336654`)
+  move to v1.3.7. Zig 0.17.0 and FFmpeg 9.0.2 are unchanged. Flash Next on CUDA still has no YaRN.
+- `0006-flashnext-prefill-mtp-lean-fix` is retired: TensorFold v1.3.7 fixes `TF_FLASHNEXT_PREFILL_MTP_LEAN=1` upstream (#5358, closing
+  ashhart/TensorFold#5332) via `plan.prefillPiece(s.cap)`, so lean prefill pieces fit the MTP scratch without a local patch.
+- `TF_FLASHNEXT_SHARED_DRAFTS` is removed from `scripts/config.sh`: v1.3.7 (#5265) makes greedy drafts beside another open stream use
+  `TF_FLASHNEXT_CONFIDENCE` directly and retired the switch upstream.
+- `0002`, `0003` and `0005` apply as they were (`0003` refreshed to zero offset). `0004` rebases its `loadPromptMx` call beside v1.3.7's
+  `currentSmCount(d)` (#5221) and renames `TF_PROMPT_MX`'s macro parameter so it does not collide with v1.3.7's PDL launch scanner (#5381).
+  `0007` rebases onto `tf_qmmf_many*` (#3131), keeps `qmmf_group.Kind`'s existing indices intact (putting `.mxfp8`/`.mxfp8_half` at the end),
+  and guards `hooks.prompt` for host-test mocks. `0008` guards `forms.expert_fast` for host-test mocks and updates `environment_flashnext_test.zig`'s
+  switch count for `TF_FLASHNEXT_PDL` and `TF_FLASHNEXT_PROMPT_EXPERT_FAST`.
+- 6-arm per-knob A/B on `v1.3.7` (`VISION=1`, `CONTEXT=262144`, `PARALLEL=5`, `fp8` KV, `WINDOW_CHECK=0` during A/B, fresh server per arm, `bench_streams.py --streams 1,2,4,5 --sizes 5000,20000,40000 --reps 3`, with cool `base_1` and warm `base_2` baselines flanking the runs to bound thermal drift to 0.6–0.8%):
+  - `base_1` (`0/0/0`): prose 1/2/4/5 `58.4 / 112.6 / 202.0 / 233.7`, code `49.5 / 94.8 / 172.9 / 205.2`, prefill 4k/16k/31k `2,607 / 2,633 / 2,672` tok/s.
+  - `PDL=1` only: prose `58.1 / 112.5 / 201.7 / 233.0`, code `49.2 / 94.6 / 172.3 / 204.5`, prefill `2,589 / 2,635 / 2,657`.
+  - `FUSED_SPLIT=1` only: prose `58.1 / 112.4 / 202.1 / 235.0`, code `49.5 / 94.6 / 173.0 / 205.8`, prefill `2,583 / 2,633 / 2,653`.
+  - `ATTN_LANES=1` only: prose `57.8 / 112.6 / 203.5 / 233.3`, code `47.9 / 92.9 / 172.5 / 208.8`, prefill `2,592 / 2,621 / 2,650`.
+  - All three ON (`1/1/1`, recipe default): prose `58.2 / 113.2 / 206.1 / 240.1`, code `49.5 / 95.5 / 176.4 / 211.6`, prefill `2,584 / 2,619 / 2,653`.
+  - `base_2` (`0/0/0`, warm repeat): prose `57.9 / 111.9 / 200.7 / 232.2`, code `49.1 / 94.0 / 171.9 / 203.9`, prefill `2,587 / 2,626 / 2,653`.
+  - All three together are super-additive at high concurrency (+3.4% prose / +3.8% code at 5 streams vs warm `base_2`, +2.7% / +3.1% even vs cool `base_1`, prefill level within 0.3%), so all three stay on (`=1`) in `scripts/config.sh`.
+- Full default-recipe check on v1.3.7 (2026-11-30, one Spark, `./start.sh restart` defaults: `VISION=1`, `CONTEXT=262144`, `PARALLEL=5`, `fp8` KV, `VIDEO=0`, `PREFILL_MTP_LEAN=1`, `WINDOW_CHECK=1`, `ATTN_LANES=1`, `FUSED_SPLIT=1`, `PDL=1`, `PROMPT_MX128=640`, `PROMPT_EXPERT_FAST=1`, `CHUNK_SOLO=4096`): `zig build test-cuda-host` (524/524 steps, 0 failed), `compile-cuda-tests`, full `scripts/prepare.sh` image build (`fatbins native video`), `scripts/harden.sh` boot gate, load in 59.4 s with window self-check (1,176/1,176 widths 1–48), `exact.py` (538 drafts accepted), `exact.py --pad 3000` (555 drafts accepted, proving `PREFILL_MTP_LEAN=1` past 3k tokens), `toolcheck.py` 3/3, `visioncheck.py` OK, `prompt_reuse.py 30000` (cold 31,557 tokens in 12.22 s, follow-ups worst 99.3% in 0.33–0.34 s), 200k `needle.py` (199,730 tokens, needle at 60%, prefill 85.22 s, found yes), `context_boundary.py --context 262144` (16 checks), and full `bench_streams.py` (prose 1..5: `58.1 / 113.0 / 162.0 / 205.5 / 239.5` tok/s; code 1..5: `49.4 / 95.5 / 137.8 / 176.4 / 210.9` tok/s; prefill 4k/8k/16k/31k/63k/126k: `2,645 / 2,650 / 2,678 / 2,666 / 2,615 / 2,522` tok/s), all passing.
+
+**2026-11-27: TensorFold v1.3.5 to v1.3.6 (`f56b1420`, 511 commits): the same speed and the same replies; its two new Flash Next opt-ins stay off.**
+- `TF_REF`, the release archive (`libtfgrammar.so`, SHA-256 `7f979048…`, the release's own `.sha256`) and the image tag (`tensorfold-qwen38:v1.3.6-f56b142`)
+  move to v1.3.6. Zig 0.17.0 and FFmpeg 9.0.2 are unchanged. Flash Next on CUDA still has no YaRN.
+- `0002`, `0004` and `0005` apply as they were. `0003` met upstream's cache-only prompt step (#4529): the attention rows' rope and cache writes moved
+  out of `attnRows` into `cuda_batch_cache.zig`, so `0003`'s fp8 cache writes move there with them (`attnRows` keeps its fp8 reads), and the new
+  lean-prefill host test's kernel stand-in gets the fp8 entry points and a bf16 sequence.
+- New for Flash Next on CUDA in v1.3.6, and what the recipe does with it:
+  - `TF_FLASHNEXT_GRAPH_TAIL=1` (opt-in upstream, #4544): a lone drafted window's rollback copies and greedy best-row pick run inside its captured
+    graph, the same bits. Level here (1s greedy 54.5 against 54.2 tok/s, copy 392.1 against 393.1), so off.
+  - `TF_FLASHNEXT_PREFILL_MTP_LEAN=1` (opt-in upstream, #4529, which still lists device checks as to do): the MTP head's prompt step keeps only its
+    caches. Here it answers `CudaFailed` (`cuMemsetD8Async`: invalid argument) on prompts over about 1,400 tokens at 1 stream and about 900 at 5
+    (where a later request can also hit an illegal address and end the server), with fp8 KV and with bf16 KV alike, so off. `exact.py`'s short
+    prompts pass with it. An unpatched v1.3.6 build with no `TF_FLASHNEXT_*` settings fails the same way, so it is upstream's: reported as
+    ashhart/TensorFold#5332 (its MTP head's `part` scratch looks sized for 256-row pieces while the lean path runs up to 3,072).
+  - TFQ3 (#4986) needs a checkpoint re-quantized to TensorFold's `.tffpw` records; NVIDIA's FP4 export has none, so nothing changes here.
+- A/B on one Spark, one fresh server per arm, interleaved twice (v1.3.6, v1.3.5, + graph tail, + lean prefill, + both), the 2026-11-26 entry's bench:
+  - v1.3.6 against v1.3.5, second pass 1s greedy / 1s sampled / 5s greedy / 5s sampled: 54.2 / 57.5 / 156.6 / 154.6 tok/s against 54.2 / 57.4 /
+    156.2 / 153.9. Copy 393.1 against 391.4. Prefill 4k / 8k / 16k / 31k / 63k / 126k: 2,386 / 2,496 / 2,528 / 2,532 / 2,490 / 2,385 tok/s against
+    2,388 / 2,474 / 2,514 / 2,517 / 2,479 / 2,380.
+  - `exact.py` on all ten servers: every output byte-identical to v1.3.5's (and to the 2026-11-26 run's), and every decode and copy reply the same
+    on every server.
+- Checked on v1.3.6: `zig build test-cuda-host` (510/510 steps, 9,818 tests passed, 52 skipped), `compile-cuda-tests`, `exact.py` on all ten
+  servers, then with the final defaults `exact.py --pad 3000`, `toolcheck.py` 3/3, `visioncheck.py`, `prompt_reuse.py 30000`
+  (worst 99.3%) and `scripts/harden.sh`'s boot gate, all passing. Not yet re-run: the needle and `context_boundary.py`.
+
+**2026-11-26: TensorFold v1.3.4 to v1.3.5 (`02b324ae`, 955 commits), and its boot-checked copy window on: a lone stream copying text 25% faster, the same replies.**
+- `TF_REF`, the release archive (`libtfgrammar.so`, SHA-256 `9223b9fd…`, the release's own `.sha256`) and the image tag (`tensorfold-qwen38:v1.3.5-02b324a`)
+  move to v1.3.5. Zig 0.17.0 and FFmpeg 9.0.2 are unchanged.
+- `0002` applies as it was. `0003` met upstream's draft buffers sized by the load's window rows (`Layout.rows`, #4801) in `cuda_mtp_draft.zig`: its
+  `initKv` and `initPartsKv` keep the fp8 head cache and take upstream's `@max(rows, l.rows)`; in `cuda_prompt.zig` its `kv` field sits beside the new
+  `widths`. `0004`'s `mx_min_n` form sits beside `readout_fused`, now `true` by default, and the new `TF_FLASHNEXT_GDN_CHAIN_TPR` in the disk-policy
+  test. `0005`'s two video errors follow the new `NoVisionTower` message.
+- New for Flash Next on CUDA in v1.3.5, and what the recipe does with it:
+  - `TF_FLASHNEXT_WINDOW_CHECK=1` (opt-in upstream, #4075): a boot self-check proves which verify widths score byte-equal to one-token steps and
+    grows a lone stream's copy window from 32 rows up to 48. With fp8 KV it proved all 1,176 rows of widths 1 to 48. **`config.sh` turns it on.**
+    It costs about 15 s at load (60.3 s against 45.5 s) and 0.02 GiB a stream (the prompt cache 4.1 to 3.9 GiB).
+  - `TF_FLASHNEXT_WINDOW_GRAPH_PARITY=1` (#4492) and `TF_FLASHNEXT_GDN_CHAIN_TPR=1` (#4484), opt-in upstream with the same bits: level here, so off.
+  - The fused read-out is now TensorFold's default (#4799); `config.sh` already set it. On by default: a non-final prompt chunk skips the last
+    layer's MLP (#4885), the MTP draft rows' best value and log-sum-exp run over 32 one-warp blocks (#4632), and the pass scratch has room for the MTP
+    head's rows, so a 128 to 1,023-token prompt with drafts on no longer writes past it (#4801).
+- A/B on one Spark, one fresh server per arm, interleaved twice (v1.3.5, v1.3.4, + window check, + graph parity, + chain TPR). Decode: five distinct
+  prompts, 256 tokens, one stream in turn (median) and five at once (sum), greedy and seeded sampled, two passes a server. Copy: one stream repeats
+  a ~1,900-token text, greedy, 768 tokens. This bench's decode figures are not comparable with the 2026-11-23 entry's.
+  - v1.3.5 against v1.3.4, second pass 1s greedy / 1s sampled / 5s greedy / 5s sampled: 54.7 / 57.5 / 158.2 / 154.6 tok/s against 54.3 / 57.3 /
+    157.4 / 154.6 (first pass within 0.5% too). Copy 314.1 against 314.3. Prefill 4k / 8k / 16k / 31k / 63k / 126k: 2,388 / 2,488 / 2,527 / 2,532 /
+    2,485 / 2,379 tok/s against 2,385 / 2,482 / 2,506 / 2,518 / 2,480 / 2,381.
+  - The window check: copy 392.5 tok/s (+25%); decode within 1% (5s 156.8 / 153.6 second pass, two servers each).
+  - Graph parity: copy 314.9, decode level. Chain TPR: copy 313.6, decode level.
+  - `exact.py` on all ten servers: every output byte-identical to v1.3.4's (and to the 2026-11-23 run's), and every decode and copy reply the same
+    on every server.
+- Checked on v1.3.5: `zig build test-cuda-host` (497/497 steps, 9,477 tests passed, 51 skipped), `compile-cuda-tests`, `exact.py` on all ten
+  servers, then with the final defaults `exact.py --pad 3000`, `toolcheck.py` 3/3, `visioncheck.py`, `prompt_reuse.py 30000` (worst 99.3%) and
+  `scripts/harden.sh`'s boot gate. Not yet re-run: the needle and `context_boundary.py`.
+
+**2026-11-23: TensorFold v1.3.2 to v1.3.4 (`12ebd414`, 990 commits), patch `0001` retired, and the pooled n-gram gather on: 5-stream decode up to 4.7% faster, the same replies.**
+- `TF_REF`, the release archive (`libtfgrammar.so`, SHA-256 `02566a52…`, the release's own `.sha256`) and the image tag (`tensorfold-qwen38:v1.3.4-12ebd41`)
+  move to v1.3.4. Zig 0.17.0 and FFmpeg 9.0.2 are unchanged.
+- `0001-vision-nvidia-fp4-tower` is gone: TensorFold v1.3.3 decodes ModelOpt's MXFP8 and NVFP4 vision linears to bf16 at load itself (#3727), the same
+  arithmetic with the code rearranged, so the patch no longer applies and isn't needed.
+- `0002` and `0004` apply as they were. `0003` met v1.3.3's image resume (`Vision.state` now takes the row a resumed prompt starts from) and v1.3.4's
+  warm turns in `cuda_lanes.zig` (the kept-state restore moved into `snaps.resumeKept`); its MTP head cache calls (`initKv`, `initPartsKv`) and
+  `prep8` field go on the new lines. `0005`'s `prepareVideo` sits beside the new `state`. The only changed +/- line is `0003`'s `state`, which passes
+  the new `from` argument.
+- New for Flash Next on CUDA in v1.3.3 and v1.3.4, and what the recipe does with it:
+  - `TF_FLASHNEXT_GATHER_EARLY=1` (opt-in upstream, #4009): a shared decode round gathers every stream's n-gram rows in one pooled read.
+    **`config.sh` turns it on.**
+  - `TF_FLASHNEXT_FUSED_SPLIT=1` (opt-in upstream, #3475): split-K decode projections of 2,048 columns or more on the fused form, the same bits.
+    Within noise here (+0.4% at most), so it stays off.
+  - The 4-bit draft head is now TensorFold's default (#3477); `config.sh` already set `TF_FLASHNEXT_DRAFT_HEAD=affine4`.
+  - On by default, not measured by this A/B: warm turns (#3219: after a chat reply a background pass prefills it, so the next turn resumes past it),
+    and long prompts beside running replies (#3486: a prompt with more than 32,768 rows left gives replies 0.25 of the time).
+- A/B on one Spark, one fresh server per arm, interleaved twice (v1.3.4, v1.3.2, + gather, + fused split, + both; five distinct prompts, 256 tokens,
+  two passes a server, the first while the n-gram table is still on disk):
+  - v1.3.4 against v1.3.2, first pass 1s greedy / 1s sampled / 5s greedy / 5s sampled: 46.9 / 41.4 / 111.9 / 96.3 tok/s against 46.6 / 41.3 / 111.4 /
+    96.4; second pass 48.6 / 44.2 / 114.6 / 104.2 against 48.6 / 44.2 / 114.5 / 104.1. Prefill 4k / 8k / 16k / 31k / 63k / 126k: 2,385 / 2,485 /
+    2,516 / 2,522 / 2,487 / 2,380 tok/s against 2,378 / 2,478 / 2,508 / 2,515 / 2,484 / 2,385.
+  - The pooled gather, first pass: 5s sampled 100.8 tok/s (+4.7%), 5s greedy 113.3 (+1.3%); second pass +0.3% on both; one stream and prefill level.
+  - The fused split: first pass 111.9 / 96.5, second pass 115.0 / 104.3 (0.0 to +0.4%). Both together: 113.6 / 100.8 and 115.3 / 104.8.
+  - `exact.py` on all ten servers: every output byte-identical to v1.3.2's, accepted drafts included.
+- Checked on v1.3.4: `zig build test-cuda-host` (470/470 steps, 8,576 tests passed, 49 skipped), `compile-cuda-tests`, `exact.py`. Not yet re-run:
+  `exact.py --pad 3000`, `toolcheck.py`, `visioncheck.py`, `prompt_reuse.py`, the needle, `context_boundary.py`, `scripts/harden.sh`'s boot gate.
+
+**2026-11-20: TensorFold v1.3.0 to v1.3.2 (`b472b9f8`, 452 commits), and its fused read-out on: prefill about 4% faster, the same replies.**
+- `TF_REF`, the release archive (`libtfgrammar.so`, SHA-256 `364ab50d…`, the release's own `.sha256`) and the image tag (`tensorfold-qwen38:v1.3.2-b472b9f`)
+  move to v1.3.2. Zig 0.17.0 and FFmpeg 9.0.2 are unchanged.
+- `0001`, `0002` and `0005` apply as they were. `0003` and `0004` met upstream's new `TF_FLASHNEXT_READOUT_FUSED` on the same lines: `0003`'s
+  `flashnext-kv8` command in `zig/tests/cuda/main.zig` goes after the new `flashnext-readout-fused` one, and `0004`'s `mx_min_n` form (and its disk-policy
+  test lines) sits beside the new `readout_fused` form. The only changed +/- line is the env-name list in that test, which now names both.
+- New for Flash Next on CUDA in v1.3.1 and v1.3.2, and what the recipe does with it:
+  - `TF_FLASHNEXT_READOUT_FUSED=1` (opt-in upstream, #3413): a prompt pass of 768 rows or more runs the BF16 hyper-connection read-out on two fused
+    tiles, three launches instead of five, every output byte the same. **`config.sh` turns it on.** This checkpoint's read-out is BF16, so it applies.
+  - TensorFold's own default chunk is now 3,072 rows (#3726), what `config.sh` already set; the setting stays, and its comment says so.
+  - The CUDA sampler's small-`top_k` fallback sorts only `top_k` candidates (#4099), with the same tokens; not measurable here (sampled decode level).
+  - `TF_FLASHNEXT_KV_PAGES` maps its page pool lazily (v1.3.1, #3066). This recipe does not use page-table KV (it keeps fp8 KV and per-stream
+    attention lanes), so nothing changes.
+  - Also new, not performance: `tensorfold log` reads the request journal, `/metrics` gains `prompt_cache_miss_total{reason}` and
+    `tensorfold:open_connections`, `GET /v1/models/{id}`, an SRPT use-after-free fix, and background prefill that keeps the reply's reasoning
+    when the client sends it back.
+- A/B on one Spark, one fresh server per arm, interleaved (v1.3.2, v1.3.0, v1.3.2 fused, v1.3.2, v1.3.2 fused; five distinct prompts, 256 tokens):
+  - v1.3.2 against v1.3.0: decode 1s greedy / 1s sampled / 5s greedy / 5s sampled 47.1 / 41.7 / 111.8 / 96.9 tok/s against 46.8 / 41.5 / 111.4 / 96.5,
+    acceptance 54-61% on both. Prefill 4k / 31k / 126k: 2,302 / 2,426 / 2,287 tok/s against 2,303 / 2,423 / 2,289. `exact.py`'s 12 replies byte-identical.
+  - The fused read-out: prefill 4k / 8k / 16k / 31k / 63k / 126k 2,384 / 2,479 / 2,511 / 2,520 / 2,482 / 2,377 tok/s against 2,303 / 2,396 / 2,414 /
+    2,422 / 2,359 / 2,288 unfused (the mean of both runs of each), +3.5% to +4.0% and +5.2% at 63k (one unfused 63k run was 1.7% low); a 126k
+    prompt takes 52.9 s instead of 55.0 s. Decode is level (within 0.5%).
+    Same greedy replies with it on and off: `exact.py`, `exact.py --pad 3000`, and cold prompts of 1,652 / 7,347 / 27,011 / 81,997 tokens, two
+    questions each.
+- Checked on v1.3.2 with the fused read-out on: `zig build test-cuda-host` (438/438 steps, 7,760 tests passed, 50 skipped) and `compile-cuda-tests`,
+  `exact.py --pad 3000` and `exact.py`, `toolcheck.py` 3/3, `visioncheck.py`, `prompt_reuse.py 30000`, a 199,730-token needle, `context_boundary.py`,
+  `scripts/harden.sh`'s boot gate.
+
+**2026-11-20: TensorFold v1.2.10 to v1.3.0 (`d3d0bf11`, 375 commits). Same five patches, same speed, the same replies.**
+- `TF_REF`, the release archive (`libtfgrammar.so`, SHA-256 `718467e0…`, the release's own `.sha256`) and the image tag (`tensorfold-qwen38:v1.3.0-d3d0bf1`)
+  move to v1.3.0. Zig 0.17.0 and FFmpeg 9.0.2 are still what upstream pins.
+- `0001`, `0002` and `0005` apply as they were. `0003` and `0004` each add a line to `tf-cuda-test`'s usage text, which v1.3.0 moved out of
+  `zig/tests/cuda/main.zig` into `main_usage.zig`; the `flashnext-kv8` and `qmmf-prompt-mx` lines go there now. Every other +/- line is unchanged.
+- Nothing in v1.3.0 takes over a patch, and every switch, flag and default the recipe relies on is unchanged. New upstream for Flash Next on CUDA: after load
+  a mixed shard keeps only the n-gram table's pages in the page cache (about 3 GiB less on the NVFP4 export; not measured here).
+- A/B on one Spark (defaults, five distinct prompts, 256 tokens; v1.3.0, v1.2.10, v1.3.0 again): decode 1s greedy / 1s sampled / 5s greedy / 5s sampled
+  47.0 / 41.7 / 112.2 / 97.1 tok/s against 46.7 / 41.4 / 111.5 / 97.0 (second pass 48.8 / 44.2 / 114.5 / 103.9 against 48.7 / 44.2 / 114.6 / 104.2),
+  acceptance 54-61% on both. Prefill 4k / 31k / 126k: 2,301 / 2,433 / 2,286 tok/s against 2,298 / 2,418 / 2,287.
+- Checked on v1.3.0: `zig build test-cuda-host` (431/431 steps, 7,454 tests passed, 40 skipped) and `compile-cuda-tests`, `exact.py --pad 3000` and
+  `exact.py` (the 12 replies byte-identical to v1.2.10's), `toolcheck.py` 3/3, `visioncheck.py`, `prompt_reuse.py 30000` (99.3%), a 199,730-token needle
+  (95.6 s), `context_boundary.py`, `scripts/harden.sh`'s boot gate.
+
+**2026-11-19: TensorFold v1.2.7 to v1.2.10 (`2a674b55`, 1,008 commits). Same five patches, same speed.**
+- `TF_REF`, the release archive (`libtfgrammar.so`, SHA-256 `c335c44f…`) and the image tag (`tensorfold-qwen38:v1.2.10-2a674b5`) move to v1.2.10. Zig 0.17.0
+  and FFmpeg 9.0.2 are what v1.2.10 pins too.
+- `0001`, `0002` and `0005` apply as they were (`0005` is now a `git diff` with index lines, so later rebases can merge 3-way). `0003` needed a hand merge in
+  `families/flashnext/cuda_disk.zig`, where upstream turned the disk tier's `Kept` callbacks into a typed `View` (`blank(c, at)`, `whole(c, st)`): the fp8 guard
+  (`error.KvFormat`, `st.kv == .bf16`) moves into the new functions. `0004` had the v1.2.8 conflict again: `loadPromptMx` goes after upstream's
+  `sys.environment.read` of `TF_FLASHNEXT_PROMPT_BF16`. Every other +/- line is unchanged.
+- Nothing in v1.2.8 to v1.2.10 takes over a patch. Every `TF_FLASHNEXT_*` switch `config.sh` sets is still read, with the same defaults; v1.2.10 now refuses a
+  malformed `TF_FLASHNEXT_CHUNK`/`_CHUNK_SOLO` by name. Upstream's batched sampled draws (`TF_FLASHNEXT_BATCH_DRAWS`, on by default) are new.
+- A/B on one Spark against the v1.2.7 image (defaults, five distinct prompts, 256 tokens; v1.2.10, v1.2.7, v1.2.10 again): decode 1s greedy / 1s sampled /
+  5s greedy / 5s sampled 47.0 / 41.7 / 111.8 / 97.3 tok/s against 47.0 / 41.5 / 111.4 / 95.0 (second pass 48.9 / 44.5 / 114.7 / 103.6 against
+  48.8 / 44.1 / 114.3 / 102.2); acceptance 54-61% on both. Prefill 4k / 31k / 126k: 2,298 / 2,413 / 2,287 tok/s against 2,301 / 2,421 / 2,295.
+- Checked on v1.2.10: `zig build test-cuda-host` and `compile-cuda-tests`, `exact.py --pad 3000` and `exact.py`, `toolcheck.py` 3/3, `visioncheck.py`,
+  `prompt_reuse.py 30000` (99.3%), a 199,730-token needle (95.8 s), `context_boundary.py`, `scripts/harden.sh`'s boot gate.
 
 **2026-11-30: patch 0013: opt-in bf16 MoE slots (`TF_FLASHNEXT_MOE_B16=1`, default off).**
 The prompt passes' MoE down kernels write every expert's fp32 output row (315 MB a 3,072-row layer) and the hyper-connection
@@ -72,6 +245,7 @@ tok/s on one stream, 212.9 to 223.0 on five), prefill +5 to +6% (about 16k token
 `FP4_TC=1` prefill +12 to +14% (2,268 tok/s). `tools/exact.py` (also `--pad 3000`) hashes are identical to the 0001-0005
 image by default; `toolcheck.py` 3/3. Method, per-patch table and the full before/after:
 [`docs/expert-panel-plan.md`](docs/expert-panel-plan.md).
+
 **2026-11-18: `scripts/harden.sh` (new) cuts the NGC base's unused ballast into its own image tag, opt-in.**
 [issue #77](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/issues/77) by
 [MimiTechAi](https://github.com/MimiTechAi) reported 28 CRITICAL and 628 HIGH from a scan of the image and brought a

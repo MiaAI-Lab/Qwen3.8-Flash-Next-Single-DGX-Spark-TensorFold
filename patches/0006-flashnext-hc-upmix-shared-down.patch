@@ -1,5 +1,5 @@
 diff --git a/zig/kernels/cuda/flashnext_hc.cu b/zig/kernels/cuda/flashnext_hc.cu
-index 928e6fd..5f55897 100644
+index 928e6fdc..5f558975 100644
 --- a/zig/kernels/cuda/flashnext_hc.cu
 +++ b/zig/kernels/cuda/flashnext_hc.cu
 @@ -500,6 +500,7 @@ extern "C" __global__ void fn_add_streams(const __nv_bfloat16* __restrict__ E, c
@@ -12,7 +12,7 @@ index 928e6fd..5f55897 100644
  extern "C" __global__ void fn_shared_swiglu(const __nv_bfloat16* GATE, const __nv_bfloat16* UP,
 diff --git a/zig/kernels/cuda/flashnext_hc_upmix.cuh b/zig/kernels/cuda/flashnext_hc_upmix.cuh
 new file mode 100644
-index 0000000..9724f75
+index 00000000..9724f75d
 --- /dev/null
 +++ b/zig/kernels/cuda/flashnext_hc_upmix.cuh
 @@ -0,0 +1,140 @@
@@ -157,16 +157,16 @@ index 0000000..9724f75
 +    }
 +}
 diff --git a/zig/kernels/cuda/qmmf.cu b/zig/kernels/cuda/qmmf.cu
-index 2e70e8d..2fd2d10 100644
+index 37c42126..aede5717 100644
 --- a/zig/kernels/cuda/qmmf.cu
 +++ b/zig/kernels/cuda/qmmf.cu
-@@ -82,6 +82,20 @@ TF_SHARED_DOWN(tf_qmmf_shared32, 32, 64)
+@@ -132,6 +132,20 @@ TF_SHARED_DOWN(tf_qmmf_shared32, 32, 64)
  TF_SHARED_DOWN(tf_qmmf_shared64, 64, 64)
  #undef TF_SHARED_DOWN
  
 +// The same for an MXFP8 down of one K slice: qmmf_kernel<MXFP8, BM, BN, 1, 4, 4, true, false, false>'s body and bits.
-+#define TF_SHARED_DOWN_MX(NAME, BM, BN) \
-+extern "C" __global__ void __launch_bounds__(128) NAME( \
++#define TF_SHARED_DOWN_MX(FN, BM, BN) \
++extern "C" __global__ void __launch_bounds__(128) FN( \
 +        const __nv_bfloat16* x, const unsigned char* w, const uint8_t* bs, float scale, float* out, \
 +        int M, int N, int K, int npad, int ldx, int group, int ldy) { \
 +    qmmf_body<MXFP8, BM, BN, 1, 4, 4, true, false, false>( \
@@ -182,29 +182,29 @@ index 2e70e8d..2fd2d10 100644
  __global__ void reduce_kernel(const float* __restrict__ part, void* __restrict__ out, long long total, int SK,
                                float scale) {
 diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
-index ed4702d..fd60934 100644
+index bd71fd23..a2dcf195 100644
 --- a/zig/src/cuda/qmmf.zig
 +++ b/zig/src/cuda/qmmf.zig
-@@ -191,6 +191,7 @@ pub const Lane = struct {
-     half: [2][2][2]Function, // by halfModeIndex, Out, then plain / cluster
-     half_below: usize = half_below_default,
-     shared_down: [4]Function = undefined,
+@@ -198,6 +198,7 @@ pub const Lane = struct {
+     fuse_split_n: usize = 0,
+     fuse_s: [2][2][2]Function = undefined, // by halfModeIndex, Out, row tile 16 then 32: the fused form at decode rows
+     many: [6]Function = undefined,
 +    shared_down_mx: [4]Function = undefined, // the same four launches for an MXFP8 down (qmmf_shared.zig)
      prompt: ?[2][2]Function = null, // Out, then plain / fused; loadPrompt() fills it on sm_12x
      prompt_k32: ?[2]Function = null, // Out; unsplit BF16 prompt calls, loadPrompt() fills it on sm_12x
      prompt_sms: usize = 0, // the device's SMs: the tile runs when its blocks fill more than half of them
-@@ -225,6 +226,10 @@ pub const Lane = struct {
-             f.* = try mod.function(name);
-             try f.allowDynamicShared(sharedBytes(.bf16, 64));
+@@ -242,6 +243,10 @@ pub const Lane = struct {
+             l.many[i] = try mod.function(name);
+             try l.many[i].allowDynamicShared(sharedBytes(.fp4, row_tiles[i / 2]));
          }
 +        for (@import("qmmf_shared.zig").symbols_mx, &l.shared_down_mx) |name, *f| {
 +            f.* = try mod.function(name);
 +            try f.allowDynamicShared(@max(sharedBytes(.mxfp8, 64), halfShared(.mxfp8)));
 +        }
          l.half_below = try halfBelow();
+         try @import("qmmf_half.zig").apply(&l, d);
          return l;
-     }
-@@ -296,6 +301,11 @@ pub const Lane = struct {
+@@ -315,6 +320,11 @@ pub const Lane = struct {
              2 * promptBlocks(m, w.n) > l.prompt_sms;
      }
  
@@ -217,7 +217,7 @@ index ed4702d..fd60934 100644
      pub fn takesPromptMx(l: Lane, w: Weight) bool {
          return l.prompt_mx != null and l.prompt_mx_min != 0 and w.mode == .mxfp8 and w.n >= l.prompt_mx_min;
 diff --git a/zig/src/cuda/qmmf_shared.zig b/zig/src/cuda/qmmf_shared.zig
-index 9b5ce78..b3e56c4 100644
+index c8812213..e731e9e6 100644
 --- a/zig/src/cuda/qmmf_shared.zig
 +++ b/zig/src/cuda/qmmf_shared.zig
 @@ -1,14 +1,15 @@
@@ -256,7 +256,7 @@ index 9b5ce78..b3e56c4 100644
      }, s, &a);
  }
  
-@@ -64,7 +66,7 @@ test "shared down stride: geometry, output address and stride match the contiguo
+@@ -65,7 +67,7 @@ test "shared down stride: geometry, output address and stride match the contiguo
          try std.testing.expectEqual(if (i == 0) q.halfShared(.bf16) else q.sharedBytes(.bf16, q.bucket(rows)), Mock.smem);
      }
      var other = w;
@@ -266,23 +266,22 @@ index 9b5ce78..b3e56c4 100644
      other = w;
      other.k = 6144;
 diff --git a/zig/src/families/flashnext/cuda_batch_hc.zig b/zig/src/families/flashnext/cuda_batch_hc.zig
-index 16648ae..fc1f9de 100644
+index 4d81fada..cf1a9077 100644
 --- a/zig/src/families/flashnext/cuda_batch_hc.zig
 +++ b/zig/src/families/flashnext/cuda_batch_hc.zig
-@@ -17,6 +17,12 @@ pub fn on() bool {
-     return !std.mem.eql(u8, std.mem.span(v), "0");
+@@ -17,6 +17,11 @@ pub fn on() bool {
+     return @import("sys").environment.read(bool, "TF_FLASHNEXT_HC_FUSE", true) catch true;
  }
  
 +/// On by default (the same bits either way); TF_FLASHNEXT_HC_UPMIX=0: the up rows stored, then mixed, as two launches.
 +pub fn upMixOn() bool {
-+    const v = std.c.getenv("TF_FLASHNEXT_HC_UPMIX") orelse return true;
-+    return !std.mem.eql(u8, std.mem.span(v), "0");
++    return @import("sys").environment.read(bool, "TF_FLASHNEXT_HC_UPMIX", true) catch true;
 +}
 +
- /// Whether hc_w's read-out takes its normed rows from the writeback: native, nothing kept, 64 rows or more, our glue.
+ /// Whether hc_w's read-out takes its normed rows from the writeback: native, nothing kept, 64 rows or more, unfused.
  pub fn fuses(pass: anytype, hc_w: wt.HcW, n: usize, keep: parts.HcKeep) bool {
      return n >= 64 and hc_w.down.native != null and std.meta.eql(keep, parts.HcKeep{}) and dims == 2560 and
-@@ -57,6 +63,11 @@ pub fn readoutNative(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
+@@ -62,8 +67,13 @@ pub fn readoutNative(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
      try pass.k.nativeMatmul(pass.stream, norm, wide, n, down, s.hc_part, s.native_part, .f32);
      const inj_ptr = if (hc_w.has_inj == 1) inj else act;
      try pass.tri.hcReduceAct(s.hc_part, act, xs_act, inj_ptr, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);
@@ -295,35 +294,40 @@ index 16648ae..fc1f9de 100644
 -    try pass.tri.hcDenseMix(s.hc_up, norm, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, n, dims, streams);
 +    try pass.tri.hcDenseMix(s.hc_up, norm, mixed, xsm, n, dims, streams);
  }
+ 
+ test "fused read-out: on takes the tiles from 768 rows and 0 keeps the five launches" {
 diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
-index 6783284..fb9721c 100644
+index 0a096ab3..6bad1701 100644
 --- a/zig/src/families/flashnext/cuda_batch_kernels.zig
 +++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
-@@ -38,19 +38,23 @@ pub const Gdn = struct {
- pub const Forms = struct {
+@@ -39,22 +39,26 @@ pub const Forms = struct {
      gdn_fused: bool = true, // TF_FLASHNEXT_GDN_FUSED
+     gdn_chain_tpr: bool = false, // TF_FLASHNEXT_GDN_CHAIN_TPR
      hc_fuse: bool = true, // TF_FLASHNEXT_HC_FUSE
 +    hc_upmix: bool = true, // TF_FLASHNEXT_HC_UPMIX
      in_pass: bool = true, // TF_FLASHNEXT_KEEP_INPASS
      readout_rows: usize = 64, // TF_FLASHNEXT_READOUT_ROWS (maxInt: never)
      fact_rows: usize = 64, // TF_FLASHNEXT_FACT_ROWS (maxInt: never)
+     readout_fused: bool = true, // TF_FLASHNEXT_READOUT_FUSED
      mx_min_n: usize = 1024, // TF_FLASHNEXT_PROMPT_MX128 (0: the exact kernels in prompt passes too)
 +    shared_mx: bool = false, // TF_FLASHNEXT_PROMPT_SHARED_MX: the shared expert's prompt rows on that tile too
  
      pub fn resolve() Forms {
          return .{
              .gdn_fused = @import("cuda_gdn_fused.zig").on(),
+             .gdn_chain_tpr = @import("cuda_gdn.zig").chainTpr(),
              .hc_fuse = @import("cuda_batch_hc.zig").on(),
 +            .hc_upmix = @import("cuda_batch_hc.zig").upMixOn(),
              .in_pass = @import("cuda_lanes_snap.zig").keepInPass(),
              .readout_rows = @import("cuda_chunk.zig").readoutTileRows(),
              .fact_rows = @import("cuda_nvfp4_tile.zig").factRows(),
+             .readout_fused = @import("readout_fused.zig").on(),
              .mx_min_n = @import("cuda_prompt_knobs.zig").mx128MinN(),
 +            .shared_mx = @import("cuda_prompt_knobs.zig").sharedMx(),
          };
      }
  };
-@@ -160,6 +164,12 @@ pub const Kernels = struct {
+@@ -174,6 +178,12 @@ pub const Kernels = struct {
          return k.nativeMatmul(s, x, ldx, m, w, y, part, out);
      }
  
@@ -335,36 +339,38 @@ index 6783284..fb9721c 100644
 +
      /// TF_FLASHNEXT_PROFILE=1: each chunk's wall time (synchronized) and its host n-gram gather on stderr.
      pub fn profile() bool {
-         const v = std.c.getenv("TF_FLASHNEXT_PROFILE") orelse return false;
+         // the startup check refused every malformed value already, so a plain default stands here
 diff --git a/zig/src/families/flashnext/cuda_batch_side.zig b/zig/src/families/flashnext/cuda_batch_side.zig
-index 2973b7d..9a3aa8f 100644
+index 7043f96c..0ac7a56f 100644
 --- a/zig/src/families/flashnext/cuda_batch_side.zig
 +++ b/zig/src/families/flashnext/cuda_batch_side.zig
-@@ -38,8 +38,8 @@ pub const Side = struct {
+@@ -36,8 +36,9 @@ pub const Side = struct {
  pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize) !void {
      const s = pass.s;
      const glue = pass.tri.own orelse return error.NativeGlueRequired;
 -    try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
 -    try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
-+    try pass.k.sharedMatmul(pass.hooks.prompt, st, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
-+    try pass.k.sharedMatmul(pass.hooks.prompt, st, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
-     try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, moe_w);
++    const is_prompt = if (@hasField(@TypeOf(pass.*), "hooks")) pass.hooks.prompt else false;
++    try pass.k.sharedMatmul(is_prompt, st, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
++    try pass.k.sharedMatmul(is_prompt, st, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
+     try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, native.shared_width);
      try down(pass, st, s.shared_act, native, n);
  }
-@@ -51,7 +51,7 @@ pub fn down(pass: anytype, st: cuda.Stream, input: u64, native: anytype, n: usiz
-     if (w.n == dims and cuda.qmmf_shared.eligible(pass.k.native_lane, n, w, moe_w, slots * dims))
-         return pass.k.native_lane.matmulF32Strided(st, input, moe_w, n, w, s.y + (slots - 1) * dims * 4, slots * dims);
+@@ -49,7 +50,8 @@ pub fn down(pass: anytype, st: cuda.Stream, input: u64, native: anytype, n: usiz
+     if (w.n == dims and cuda.qmmf_shared.eligible(pass.k.native_lane, n, w, native.shared_width, s.slots * dims))
+         return pass.k.native_lane.matmulF32Strided(st, input, native.shared_width, n, w, s.y + (s.slots - 1) * dims * 4, s.slots * dims);
      const glue = pass.tri.own orelse return error.NativeGlueRequired;
--    try pass.k.nativeMatmul(st, input, moe_w, n, w, s.shared_out, s.native_part, .f32);
-+    try pass.k.sharedMatmul(pass.hooks.prompt, st, input, moe_w, n, w, s.shared_out, s.native_part, .f32);
-     try glue.sharedScatter(st, s.shared_out, s.y, n, dims, slots);
+-    try pass.k.nativeMatmul(st, input, native.shared_width, n, w, s.shared_out, s.native_part, .f32);
++    const is_prompt = if (@hasField(@TypeOf(pass.*), "hooks")) pass.hooks.prompt else false;
++    try pass.k.sharedMatmul(is_prompt, st, input, native.shared_width, n, w, s.shared_out, s.native_part, .f32);
+     try glue.sharedScatter(st, s.shared_out, s.y, n, dims, s.slots);
  }
  
 diff --git a/zig/src/families/flashnext/cuda_disk.zig b/zig/src/families/flashnext/cuda_disk.zig
-index 9f3c66d..9aec5bb 100644
+index a25c9597..ba73b7c9 100644
 --- a/zig/src/families/flashnext/cuda_disk.zig
 +++ b/zig/src/families/flashnext/cuda_disk.zig
-@@ -168,6 +168,7 @@ pub fn policyOf(c: anytype) [13]u64 {
+@@ -126,6 +126,7 @@ pub fn policyOf(c: anytype) [13]u64 {
      if (k.expert_tile) |x| grids.update(std.mem.asBytes(&x.resident));
      grids.update(std.mem.asBytes(&k.native_lane.prompt_sms)); // a BF16 prompt tile runs over half these SMs' worth
      grids.update(std.mem.asBytes(&f.mx_min_n)); // TF_FLASHNEXT_PROMPT_MX128: the MXFP8 projections on the relaxed prompt tile
@@ -373,7 +379,7 @@ index 9f3c66d..9aec5bb 100644
          // TF_FLASHNEXT_CHUNK_SOLO and _CHUNK as resolved: a pass's rows alone, and beside a decoding stream
          e.chunk,
 diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
-index ecd0796..38ca4b0 100644
+index 3f9d9aff..7d834aa9 100644
 --- a/zig/src/families/flashnext/cuda_glue.zig
 +++ b/zig/src/families/flashnext/cuda_glue.zig
 @@ -43,6 +43,7 @@ const Fns = struct {
@@ -384,7 +390,7 @@ index ecd0796..38ca4b0 100644
      shared_swiglu: cuda.Function,
      shared_scatter: cuda.Function,
      down: cuda.Function,
-@@ -144,6 +145,7 @@ pub const Glue = struct {
+@@ -146,6 +147,7 @@ pub const Glue = struct {
              .normalize_cols = try g.hc.function("fn_hc_normalize_cols"),
              .dense_mix8 = try g.hc.function("fn_hc_dense_mix8"),
              .dense_mix = try g.hc.function("fn_hc_dense_mix"),
@@ -392,7 +398,7 @@ index ecd0796..38ca4b0 100644
              .shared_swiglu = try g.hc.function("fn_shared_swiglu"),
              .shared_scatter = try g.hc.function("fn_shared_scatter"),
              .down = try g.hc.function("fn_hc_down"),
-@@ -436,6 +438,20 @@ pub const Glue = struct {
+@@ -463,6 +465,20 @@ pub const Glue = struct {
          try cuda.launch.launch(g.f.dense_mix8, .{ .grid = .{ .x = @intCast(rows), .y = @intCast((dims / 32 + 7) / 8) }, .block = .{ .x = 256 } }, s, &args);
      }
  
@@ -414,10 +420,10 @@ index ecd0796..38ca4b0 100644
          var a: cuda.Args = .{};
          ptrs(&a, &.{ gate, up, act });
 diff --git a/zig/src/families/flashnext/cuda_launch.zig b/zig/src/families/flashnext/cuda_launch.zig
-index 10535de..cda03dd 100644
+index 87170a65..9bfb8e28 100644
 --- a/zig/src/families/flashnext/cuda_launch.zig
 +++ b/zig/src/families/flashnext/cuda_launch.zig
-@@ -273,6 +273,11 @@ pub const Tri = struct {
+@@ -280,6 +280,11 @@ pub const Tri = struct {
          return g.hcDenseMix(t.s, up, norm, mixed, sums, rows, dims, streams);
      }
  
@@ -430,7 +436,7 @@ index 10535de..cda03dd 100644
      pub fn hcReduceAct(t: Tri, part: u64, act: u64, xs: u64, inj: u64, sk: usize, rows: usize, streams: usize, low: usize, ndn: usize, has_inj: usize) !void {
          if (t.glue("_hc_reduce_act")) |g| return g.hcReduceAct(t.s, part, act, xs, inj, sk, rows, streams, low, ndn, has_inj);
 diff --git a/zig/src/families/flashnext/cuda_paging_batch_test.zig b/zig/src/families/flashnext/cuda_paging_batch_test.zig
-index 3fab742..dfdd56e 100644
+index aae9cfbb..f812ed4a 100644
 --- a/zig/src/families/flashnext/cuda_paging_batch_test.zig
 +++ b/zig/src/families/flashnext/cuda_paging_batch_test.zig
 @@ -78,6 +78,7 @@ const Fake = struct {
@@ -442,7 +448,7 @@ index 3fab742..dfdd56e 100644
      pub fn hcReduceAct(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {}
      pub fn hcUpmixUp(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, up: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {
 diff --git a/zig/src/families/flashnext/cuda_prompt_knobs.zig b/zig/src/families/flashnext/cuda_prompt_knobs.zig
-index 672d80b..20ab75b 100644
+index 672d80bf..20ab75b9 100644
 --- a/zig/src/families/flashnext/cuda_prompt_knobs.zig
 +++ b/zig/src/families/flashnext/cuda_prompt_knobs.zig
 @@ -8,6 +8,13 @@ pub fn mx128MinN() usize {
@@ -460,17 +466,18 @@ index 672d80b..20ab75b 100644
      if (std.c.getenv("TF_FLASHNEXT_PROMPT_MX128") == null) try std.testing.expectEqual(@as(usize, 1024), mx128MinN());
  }
 diff --git a/zig/src/families/flashnext/cuda_shared_split.zig b/zig/src/families/flashnext/cuda_shared_split.zig
-index 2ec348b..534b0ad 100644
+index ca16ae2a..58bce438 100644
 --- a/zig/src/families/flashnext/cuda_shared_split.zig
 +++ b/zig/src/families/flashnext/cuda_shared_split.zig
-@@ -9,8 +9,10 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize) !void {
+@@ -9,8 +9,11 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize) !void {
      const dims = wt.dims;
      const glue = self.tri.own orelse return error.NativeGlueRequired;
-     const width = if (native.split_shared) wt.moe_w / 2 else wt.moe_w;
+     const width = if (native.split_shared) native.shared_width / 2 else native.shared_width;
 -    try self.k.native_lane.matmul(self.stream, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part);
 -    try self.k.native_lane.matmul(self.stream, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part);
 +    // a whole (unsplit) shared expert's prompt rows may take the relaxed MXFP8 tile (TF_FLASHNEXT_PROMPT_SHARED_MX)
-+    const relaxed = !native.split_shared and self.k.forms.shared_mx and self.hooks.prompt;
++    const is_prompt = if (@hasField(@TypeOf(self.*), "hooks")) self.hooks.prompt else false;
++    const relaxed = !native.split_shared and self.k.forms.shared_mx and is_prompt;
 +    try self.k.sharedMatmul(relaxed, self.stream, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
 +    try self.k.sharedMatmul(relaxed, self.stream, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
      try glue.sharedSwiGLU(self.stream, s.shared_gate, s.shared_up, s.shared_act, n, width);
