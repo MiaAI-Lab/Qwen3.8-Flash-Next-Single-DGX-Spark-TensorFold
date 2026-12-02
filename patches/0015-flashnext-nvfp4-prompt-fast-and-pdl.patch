@@ -161,10 +161,10 @@ index 121d3e8b..bfb548ce 100644
  // ---- Wave 3 ----
  // TF_FLASHNEXT_PROMPT_FP4_TC (sm_121a): rows quantized to NVFP4 (tf_nvfp4_quant_rows) times the same packed weights
 diff --git a/zig/src/cuda/experts_tile.zig b/zig/src/cuda/experts_tile.zig
-index 52f13faa..0d021a32 100644
+index 37c93a89..be9424c0 100644
 --- a/zig/src/cuda/experts_tile.zig
 +++ b/zig/src/cuda/experts_tile.zig
-@@ -46,6 +46,8 @@ pub const Tile = struct {
+@@ -38,6 +38,8 @@ pub const Tile = struct {
      mod: Module,
      fns: [2]Function,
      resident: [2]usize,
@@ -173,7 +173,7 @@ index 52f13faa..0d021a32 100644
      selection: Mode,
      fp4: Fp4 = .off,
      /// swiglu, down_f32, quant_rows
-@@ -54,23 +56,33 @@ pub const Tile = struct {
+@@ -46,23 +48,33 @@ pub const Tile = struct {
      /// The down tile storing bf16 rows (TF_FLASHNEXT_MOE_B16) and its resident blocks; loaded with the tile.
      down_b16: Function = undefined,
      down_b16_resident: usize = 0,
@@ -208,7 +208,7 @@ index 52f13faa..0d021a32 100644
          if (fp4 != .off) {
              for (fp4_symbols, &tile.fp4_fns) |name, *f| f.* = try m.function(name);
              for (fp4_shared, tile.fp4_fns[0..2], &tile.fp4_resident) |bytes, f, *resident| resident.* = @max(1, try f.occupancy(256, bytes)) * sms;
-@@ -88,6 +100,9 @@ pub const Tile = struct {
+@@ -80,6 +92,9 @@ pub const Tile = struct {
          return t.fp4 != .off and (epi == .up or (epi == .down_f32 and t.fp4 == .both));
      }
      pub fn run(t: *const Tile, s: Stream, epi: experts.Epi, in: experts.Rows, l: experts.Layer, p: grouped.Plan, out: u64, items: usize, skip: i32, q: Rows4) !void {
@@ -218,7 +218,7 @@ index 52f13faa..0d021a32 100644
          if (t.fp4Takes(epi) and q.codes != 0 and !(epi == .up and l.relu2)) return t.runFp4(s, epi, in, l, p, out, items, skip, q);
          if (!t.takes(epi) or (epi == .up and l.relu2)) return error.EpilogueNotBuilt;
          const gate = epi == .up;
-@@ -95,7 +110,8 @@ pub const Tile = struct {
+@@ -87,7 +102,8 @@ pub const Tile = struct {
          const n = if (gate) l.width else l.dims;
          const k = if (gate) l.dims else l.width;
          if (n == 0 or k == 0 or n % 32 != 0 or k % 32 != 0 or in.stride < k) return error.BadExpertShape;
@@ -228,7 +228,7 @@ index 52f13faa..0d021a32 100644
          if (grid == 0) return;
          var a: launch.Args = .{};
          a.add(in.x);
-@@ -109,7 +125,9 @@ pub const Tile = struct {
+@@ -101,7 +117,9 @@ pub const Tile = struct {
          a.add(@as(i32, @intCast(n)));
          a.add(if (gate) l.limit else @as(f32, 0));
          a.add(skip);
@@ -239,7 +239,7 @@ index 52f13faa..0d021a32 100644
      }
      /// Whether runDownB16 serves the down epilogue: the W4A16 tile takes it (TF_FLASHNEXT_PROMPT_EXPERT_TILE=2) and the FP4 tile does not.
      pub fn takesDownB16(t: *const Tile) bool {
-@@ -117,11 +135,15 @@ pub const Tile = struct {
+@@ -109,11 +127,15 @@ pub const Tile = struct {
      }
      /// run(.down_f32) with the output rows in bf16 (each rounded once from the fp32 sums), the same plan, weights and sums.
      pub fn runDownB16(t: *const Tile, s: Stream, in: experts.Rows, l: experts.Layer, p: grouped.Plan, out: u64, items: usize, skip: i32) !void {
@@ -256,7 +256,7 @@ index 52f13faa..0d021a32 100644
          if (grid == 0) return;
          var a: launch.Args = .{};
          a.add(in.x);
-@@ -135,7 +157,9 @@ pub const Tile = struct {
+@@ -127,7 +149,9 @@ pub const Tile = struct {
          a.add(@as(i32, @intCast(n)));
          a.add(@as(f32, 0));
          a.add(skip);
@@ -268,7 +268,7 @@ index 52f13faa..0d021a32 100644
      /// The rows (q.rows of in.x) to NVFP4 in q, then the FP4 tile on them: same plan, weights and outputs as run.
      fn runFp4(t: *const Tile, s: Stream, epi: experts.Epi, in: experts.Rows, l: experts.Layer, p: grouped.Plan, out: u64, items: usize, skip: i32, q: Rows4) !void {
 diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
-index ebb96a31..add6f242 100644
+index 808bee80..7806ea5c 100644
 --- a/zig/src/families/flashnext/cuda_batch_kernels.zig
 +++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
 @@ -46,6 +46,7 @@ pub const Forms = struct {
@@ -287,7 +287,7 @@ index ebb96a31..add6f242 100644
              .gdn_wy = @import("cuda_prompt_knobs.zig").gdnWy(),
              .moe_b16 = @import("cuda_prompt_knobs.zig").moeB16(),
          };
-@@ -144,8 +146,11 @@ pub const Kernels = struct {
+@@ -147,8 +149,11 @@ pub const Kernels = struct {
          errdefer k.tiles.unload();
          k.router = try cuda.grouped.Router.resolve(k.experts);
          k.moe = try cuda.experts.RowsExperts.resolve(k.rows);
@@ -301,10 +301,10 @@ index ebb96a31..add6f242 100644
          const bf16 = try @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_BF16", true);
          if (bf16) try k.native_lane.loadPrompt(d); // the shapes qmmf-prompt-bench times
 diff --git a/zig/src/families/flashnext/cuda_disk.zig b/zig/src/families/flashnext/cuda_disk.zig
-index 3fd05582..c3c684c1 100644
+index 96083d7c..d62168cd 100644
 --- a/zig/src/families/flashnext/cuda_disk.zig
 +++ b/zig/src/families/flashnext/cuda_disk.zig
-@@ -128,6 +128,7 @@ pub fn policyOf(c: anytype) [13]u64 {
+@@ -133,6 +133,7 @@ pub fn policyOf(c: anytype) [13]u64 {
      grids.update(std.mem.asBytes(&k.native_lane.prompt_sms)); // a BF16 prompt tile runs over half these SMs' worth
      grids.update(std.mem.asBytes(&f.mx_min_n)); // TF_FLASHNEXT_PROMPT_MX128: the MXFP8 projections on the relaxed prompt tile
      if (f.shared_mx) grids.update("shared_mx"); // TF_FLASHNEXT_PROMPT_SHARED_MX; off leaves the key as it was
@@ -313,7 +313,7 @@ index 3fd05582..c3c684c1 100644
      if (f.gdn_wy) grids.update("gdn_wy"); // TF_FLASHNEXT_GDN_WY; off leaves the key as it was
      if (@import("cuda_prompt_knobs.zig").qsaTc()) grids.update("qsa_tc"); // TF_FLASHNEXT_QSA_TC; off leaves the key as it was
 diff --git a/zig/src/families/flashnext/cuda_moe_native.zig b/zig/src/families/flashnext/cuda_moe_native.zig
-index 1feb1ba5..2b68cbce 100644
+index bc449e22..b61f7cbf 100644
 --- a/zig/src/families/flashnext/cuda_moe_native.zig
 +++ b/zig/src/families/flashnext/cuda_moe_native.zig
 @@ -15,7 +15,7 @@ const experts_n = wt.experts_n;
@@ -325,7 +325,7 @@ index 1feb1ba5..2b68cbce 100644
      const w = native.shared[2].native orelse return false;
      return w.mode == .mxfp8 and w.n == dims and cuda.qmmf_shared.eligible(self.k.native_lane, n, w, native.shared_width, self.s.slots * dims);
  }
-@@ -43,14 +43,14 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
+@@ -67,14 +67,14 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
      const side = try shared.fork(self, native, n);
      switch (owned.format) {
          .nvfp4 => {
@@ -428,10 +428,10 @@ index afec2ede..77ddf15d 100644
  pub const moe_b16_min_rows: usize = 256;
  
 diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
-index f44a4c7e..d39436a6 100644
+index 69a5df50..fc2d9dc1 100644
 --- a/zig/src/platform/environment.zig
 +++ b/zig/src/platform/environment.zig
-@@ -324,6 +324,20 @@ const stock_rules = [_]Rule{
+@@ -284,6 +284,20 @@ const stock_rules = [_]Rule{
      .{ .name = "TF_FLASHNEXT_SHARD_HEAD", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
      .{ .name = "TF_FLASHNEXT_FUSED_SPLIT", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
      .{ .name = "TF_FLASHNEXT_ATTN_LANES", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
@@ -453,22 +453,22 @@ index f44a4c7e..d39436a6 100644
      .{ .name = "TF_FLASHNEXT_TABLE_WARM", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
      .{ .name = "TF_FLASHNEXT_GATHER_EARLY", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1: one pooled n-gram gather a shared pass; default 0)" },
 diff --git a/zig/src/platform/environment_flashnext_test.zig b/zig/src/platform/environment_flashnext_test.zig
-index 49bcea74..c72023f4 100644
+index 4722672f..44439828 100644
 --- a/zig/src/platform/environment_flashnext_test.zig
 +++ b/zig/src/platform/environment_flashnext_test.zig
 @@ -33,13 +33,13 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
      try t.expect(std.mem.endsWith(u8, why.?, e.rule(name).forms));
  }
  
--test "Flash Next strict env: the table holds all 46 settings: 30 switches, 10 integers, 1 real, 5 structured" {
-+test "Flash Next strict env: the table holds all 60 settings: 43 switches, 10 integers, 1 real, 6 structured" {
+-test "Flash Next strict env: the table holds all 55 settings: 34 switches, 13 integers, 3 reals, 5 structured" {
++test "Flash Next strict env: the table holds all 69 settings: 47 switches, 13 integers, 3 reals, 6 structured" {
      var counts: [4]usize = @splat(0);
      for (e.rules) |r| if (r.scope == .flashnext) {
-         try t.expect(std.mem.startsWith(u8, r.name, "TF_FLASHNEXT_") or std.mem.eql(u8, r.name, "TENSORFOLD_CHECKPOINT_SHA256"));
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_FLASHNEXT_") or std.mem.startsWith(u8, r.name, "FZ_") or std.mem.eql(u8, r.name, "TENSORFOLD_CHECKPOINT_SHA256"));
          counts[@backingInt(group(r))] += 1;
      };
--    try t.expectEqual([4]usize{ 30, 10, 1, 5 }, counts);
-+    try t.expectEqual([4]usize{ 43, 10, 1, 6 }, counts);
+-    try t.expectEqual([4]usize{ 34, 13, 3, 5 }, counts);
++    try t.expectEqual([4]usize{ 47, 13, 3, 6 }, counts);
  }
  
  test "Flash Next strict env: unset reads the caller default and every row keeps its blank contract" {

@@ -13,10 +13,10 @@ index 026e90cf..145258cf 100644
                      try self.ops().prefillChunk(&l.seq, d, ids, at, cut.stop, marks);
                  } else if (self.ranks) |r| {
 diff --git a/zig/src/families/flashnext/cuda_ple.zig b/zig/src/families/flashnext/cuda_ple.zig
-index f419deeb..b643aa11 100644
+index 2be423e9..317e29e1 100644
 --- a/zig/src/families/flashnext/cuda_ple.zig
 +++ b/zig/src/families/flashnext/cuda_ple.zig
-@@ -514,6 +514,7 @@ pub const Ngram = struct {
+@@ -517,6 +517,7 @@ pub const Ngram = struct {
      };
  
      pub const warmAhead = @import("cuda_ple_ahead.zig").warm;

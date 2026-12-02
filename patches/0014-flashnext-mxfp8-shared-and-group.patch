@@ -50,7 +50,7 @@ index 1f58b4d5..ea3ded79 100644
  
  // Names the Zig launcher loads (qmmf.zig Lane.prompt_mx): block rows x columns, warps, stages, bf16 or fp32 out, blocks an SM.
 diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
-index 221ac900..96f69741 100644
+index 8bcf0caa..0fd07cff 100644
 --- a/zig/src/cuda/qmmf.zig
 +++ b/zig/src/cuda/qmmf.zig
 @@ -339,13 +339,22 @@ pub const Lane = struct {
@@ -155,7 +155,7 @@ index 65cc9a46..17bc4a40 100644
      pub fn load(l: *const q.Lane) !Group {
          var g: Group = undefined;
 diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
-index b461a39c..ebb96a31 100644
+index c9879e65..808bee80 100644
 --- a/zig/src/families/flashnext/cuda_batch_kernels.zig
 +++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
 @@ -89,6 +89,8 @@ pub const Kernels = struct {
@@ -167,7 +167,7 @@ index b461a39c..ebb96a31 100644
      nvfp4: cuda.experts.Nvfp4Experts,
      /// Block-FP8 routed experts (the MTP head of NVIDIA's NVFP4 checkpoint; cuda_moe_native.zig).
      fp8: cuda.experts.Fp8Experts,
-@@ -144,6 +146,7 @@ pub const Kernels = struct {
+@@ -147,6 +149,7 @@ pub const Kernels = struct {
          k.moe = try cuda.experts.RowsExperts.resolve(k.rows);
          k.native_lane = try cuda.qmmf.Lane.load(d, (try d.currentCapability()) / 10); // the current device: its tiles
          errdefer k.native_lane.unload();

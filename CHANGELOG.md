@@ -1,9 +1,15 @@
 # Changelog
 
-Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:v1.3.7-b336654`, built by
-`scripts/prepare.sh` from TensorFold v1.3.7 (`b3366549`) plus `patches/` (0002 to 0015).
+Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:v1.3.8-fb00ac3`, built by
+`scripts/prepare.sh` from TensorFold v1.3.8 (`fb00ac31`) plus `patches/` (0002 to 0015).
 
 ## Unreleased
+
+**2026-12-02: TensorFold v1.3.7 to v1.3.8 (`fb00ac31`): same replies, all 14 patches (`0002`–`0015`) still apply.**
+- `TF_REF`, the release archive (`libtfgrammar.so`, SHA-256 `908d5444…`, the release's own `.sha256`) and the image tag (`tensorfold-qwen38:v1.3.8-fb00ac3`)
+  move to v1.3.8. Zig 0.17.0 and FFmpeg 9.0.2 are unchanged. Flash Next on CUDA still has no YaRN, no fp8 KV, no video path, and none of `0006`–`0015` were upstreamed, so all 14 patches (`0002`–`0015`) remain active.
+- 9 of the 14 patches (`0002`–`0006`, `0009`–`0011`, `0013`) apply unchanged with zero offset on `fb00ac31`. `0007` adds `= null` default to `Engine.head2` for v1.3.8's struct-default engine init guard; `0008` drops `experts_tile.mode` (removed upstream) and keeps `const std = @import("std")` for `fp4Mode`/`fp4Env`; `0012` and `0014` refresh context to zero offset; `0015` updates `environment_flashnext_test.zig`'s strict-env counts (`69` settings: `47` switches, `13` integers, `3` reals, `6` structured) alongside v1.3.8's 5 new `TF_FLASHNEXT_*` sampling settings.
+- Full default-recipe check on v1.3.8 + `0002`–`0015` (2026-12-02, one Spark, `./start.sh restart` defaults: `VISION=1`, `CONTEXT=262144`, `PARALLEL=5`, `fp8` KV, `VIDEO=0`, patches `4c214d959835`): `zig build test-cuda-host` (0 failed), `zig build compile-cuda-tests`, `zig build check-native-cuda-host`, full `scripts/prepare.sh` image build (`fatbins native video`), `scripts/harden.sh` boot gate, load in 60.5 s with window self-check (1,176/1,176 widths 1–48), `exact.py` (538 drafts accepted, every reply hash bit-identical to v1.3.7), `exact.py --pad 3000` (555 drafts accepted, every reply hash bit-identical to v1.3.7), `toolcheck.py` 3/3, `visioncheck.py` OK, `prompt_reuse.py 30000` (cold 31,557 tokens in 11.39 s, follow-ups worst 99.3% in 0.32–0.33 s), 200k `needle.py` (199,730 tokens, needle at 60%, prefill **81.02 s**, found yes), `context_boundary.py --context 262144` (16 checks), and full `bench_streams.py` (prose 1..5: **62.2 / 121.0 / 172.5 / 218.6 / 253.9** tok/s; code 1..5: **53.4 / 102.9 / 148.1 / 188.9 / 224.8** tok/s; prefill 4k/8k/16k/31k/63k/126k: **2,750 / 2,912 / 2,947 / 2,906 / 2,830 / 2,699** tok/s), all passing.
 
 **2026-12-01: Rebase `main`'s patches `0006`–`0013` and `CHECKPOINT=int4` refusal onto TensorFold v1.3.7 (`b3366549`) alongside Spark stack (`0014`–`0015`).**
 - All eight newly landed optimization patches from `main` (`0006` HC upmix + strided shared down, `0007` exact two-stage verify `lm_head`, `0008` opt-in W4A4 FP4 TC MoE, `0009` raw-fp8 prompt attention with native `sm_121a` `e4m3x2->bf16x2`, `0010` opt-in tensor-core QSA scores, `0011` opt-in WY DeltaNet prefill, `0012` async PLE hints + `TF_FLASHNEXT_TABLE_WARM=1`, `0013` opt-in bf16 MoE slots) are rebased cleanly onto TensorFold `v1.3.7` (zero offset; `0007` composes with `v1.3.7`'s batched `cuda_draw_batch.drawsMany`; `0006`/`0013` rename `TF_SHARED_DOWN_MX*`'s macro param so `v1.3.7`'s PDL scanner stays clean).

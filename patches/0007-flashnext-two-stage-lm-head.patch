@@ -337,7 +337,7 @@ index 56cdd840..7d70dcff 100644
  pub fn projectHead(self: anytype, out: u64, n: usize) !void {
      const s = self.s;
 diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
-index e5010b37..4503835e 100644
+index 9183d245..6d917f04 100644
 --- a/zig/src/families/flashnext/cuda_batch_state.zig
 +++ b/zig/src/families/flashnext/cuda_batch_state.zig
 @@ -155,6 +155,8 @@ pub const Hooks = struct {
@@ -811,7 +811,7 @@ index 19ef850f..ea6d1ecb 100644
          pub fn rollback(o: Self, seq: *prompt.Seq, d: *Draft, keep: usize) !void {
              if (o.main) |m| return m.rollback(m.ptr, seq, d, keep);
 diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
-index 82cc3ddd..ba77c66b 100644
+index 3b163d75..ed22b3c4 100644
 --- a/zig/src/families/flashnext/cuda_prompt.zig
 +++ b/zig/src/families/flashnext/cuda_prompt.zig
 @@ -107,6 +107,8 @@ pub const Engine = struct {
@@ -819,11 +819,11 @@ index 82cc3ddd..ba77c66b 100644
      mixer: HcW,
      head_q: Q4,
 +    /// The two-stage verify head (cuda_head2.zig), null: off.
-+    head2: ?*@import("cuda_head2.zig").Head2,
++    head2: ?*@import("cuda_head2.zig").Head2 = null,
      eos: i64,
      layers: [layers_n]Layer,
      n_layers: usize,
-@@ -198,6 +200,12 @@ pub const Engine = struct {
+@@ -201,6 +203,12 @@ pub const Engine = struct {
              e.head_q = try uploadQ4(gpa, driver, head_w.w, head_w.s, head_w.b, vocab, dims / 8);
          }
          errdefer e.head_q.free();
@@ -836,7 +836,7 @@ index 82cc3ddd..ba77c66b 100644
          var pack_mod = try cuda.Module.load(driver, cuda.kernels.experts_pack);
          defer pack_mod.unload();
          const pack_fn = try pack_mod.function(weights.pack_symbol);
-@@ -247,6 +255,7 @@ pub const Engine = struct {
+@@ -251,6 +259,7 @@ pub const Engine = struct {
          e.batch_k.deinit();
          e.ngram.deinit();
          for (e.layers[0..e.n_layers]) |*l| l.free(e.gpa);
@@ -844,7 +844,7 @@ index 82cc3ddd..ba77c66b 100644
          e.head_q.free();
          e.mixer.free();
          e.table.deinit();
-@@ -286,7 +295,7 @@ pub const Engine = struct {
+@@ -290,7 +299,7 @@ pub const Engine = struct {
      /// The resident weights a pass reads, with the taught layers' pockets.
      pub fn model(e: *Engine) batch.Model {
          const m = e.pockets.mask();

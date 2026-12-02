@@ -15,7 +15,7 @@
 
 Serve **Qwen3.8 Flash Next** from a single NVIDIA DGX Spark (GB10, 128 GB) through an OpenAI-compatible API. It runs
 [TensorFold](https://github.com/ashhart/TensorFold)'s Zig engine, `tensorfold-native` (release
-[v1.3.7](https://github.com/ashhart/TensorFold/releases/tag/v1.3.7), commit `b3366549`, with this recipe's patches on top), in NVIDIA's PyTorch container. One GPU,
+[v1.3.8](https://github.com/ashhart/TensorFold/releases/tag/v1.3.8), commit `fb00ac31`, with this recipe's patches on top), in NVIDIA's PyTorch container. One GPU,
 with image input (`VISION=1`) and, with `VIDEO=1`, video too (see [Images and video](#images-and-video)). `VISION=0` serves text only.
 
 The default checkpoint is NVIDIA's FP4 QAD export: routed experts in NVFP4 (group size 16, CSF-compressed scale factors),
@@ -39,7 +39,7 @@ is unchanged.
 ## Performance
 
 > **The sparkDash tables below are the v1.1.4 build's** (TensorFold v1.1.4 with its patches `0001` to `0017`, 2026-10-27). The recipe now builds
-> TensorFold v1.3.7 with patches `0002` to `0015` ([What the patches are](#what-the-patches-are); the A/B below ran on v1.2.7 with `0001` to `0004`); sparkDash has not been
+> TensorFold v1.3.8 with patches `0002` to `0015` ([What the patches are](#what-the-patches-are); the A/B below ran on v1.2.7 with `0001` to `0004`); sparkDash has not been
 > re-run on it. What has been
 > measured is an A/B of the two builds with `tools/bench_streams.py` on the same Spark (2026-11-12, defaults, greedy, 256 tokens, median of 3,
 > every stream the same prompt; v1.2.7 here with its default 1,536-row passes):
@@ -61,7 +61,7 @@ is unchanged.
 > v1.3.5 (2026-11-26) prefills the same (2,388 / 2,532 / 2,379 tok/s) and decodes the same, and its boot-checked copy window
 > (`TF_FLASHNEXT_WINDOW_CHECK=1`, now the recipe's default) makes one stream repeating a ~1,900-token text 25% faster (314 to 392 tok/s).
 > v1.3.6 (2026-11-27) prefills the same (2,386 / 2,532 / 2,385 tok/s), decodes the same and copies the same (393 tok/s), with the same replies.
-> v1.3.7 with patches `0002` to `0015` and the current defaults (2026-12-01, `tools/bench_streams.py`, `VISION=1`, `CONTEXT=262144`, `PARALLEL=5`, `fp8` KV) decodes prose **62.2 / 172.3 / 253.1 tok/s** and code **53.3 / 147.8 / 224.6 tok/s** at 1 / 3 / 5 streams, prefills **2,733 / 2,911 / 2,705 tok/s** at 4k / 31k / 126k tokens (peaking at **2,961 tok/s** at 16k), and runs the 199,730-token needle prefill in **80.98 s**.
+> v1.3.8 with patches `0002` to `0015` and the current defaults (2026-12-02, `tools/bench_streams.py`, `VISION=1`, `CONTEXT=262144`, `PARALLEL=5`, `fp8` KV) decodes prose **62.2 / 172.5 / 253.9 tok/s** and code **53.4 / 148.1 / 224.8 tok/s** at 1 / 3 / 5 streams, prefills **2,750 / 2,906 / 2,699 tok/s** at 4k / 31k / 126k tokens (peaking at **2,947 tok/s** at 16k), and runs the 199,730-token needle prefill in **81.02 s**.
 
 Numbers for the default checkpoint, **`nvidia/Qwen3.8-Flash-Next-FP4-Local`** (NVIDIA's QAD FP4 export), as `./start.sh` served it: 262,144-token
 window, 5 requests at once, fp8 KV, vision on, MTP drafts, TensorFold v1.1.4 with patches `0001` to `0017`. One DGX Spark (GB10), measured with
@@ -124,8 +124,7 @@ The Python numbers come from an earlier run with its own settings, so read these
 
 ### Checks
 
-On the v1.3.7 build with patches `0002` to `0015` (2026-12-01, one Spark, `./start.sh` defaults: `VISION=1`, `CONTEXT=262144`, `PARALLEL=5`, `fp8` KV, `VIDEO=0`): `zig build test-cuda-host` (524/524 steps,
-0 failed), `zig build compile-cuda-tests`, `scripts/prepare.sh` (`fatbins native video`), the `scripts/harden.sh` boot gate, boot window self-check (1,176/1,176 widths 1–48), `tools/exact.py` (538 drafts accepted, bit-identical hashes), `tools/exact.py --pad 3000` (555 drafts accepted, bit-identical hashes), `tools/toolcheck.py` 3/3, `tools/visioncheck.py`, `tools/prompt_reuse.py 30000` (31,557 tokens cold in 11.37 s, follow-ups worst 99.3%), `tools/needle.py` (199,730 tokens, needle at 60%, prefill 80.98 s, found yes), `tools/context_boundary.py --context 262144` (16 checks), and `tools/bench_streams.py` (prose 1..5: 62.2 / 121.2 / 172.3 / 218.2 / 253.1 tok/s; code 1..5: 53.3 / 102.9 / 147.8 / 188.5 / 224.6 tok/s; prefill 4k..126k: 2,733 / 2,913 / 2,961 / 2,911 / 2,835 / 2,705 tok/s) all pass. Upstream v1.3.7
+On the v1.3.8 build with patches `0002` to `0015` (2026-12-02, one Spark, `./start.sh` defaults: `VISION=1`, `CONTEXT=262144`, `PARALLEL=5`, `fp8` KV, `VIDEO=0`): `zig build test-cuda-host` (0 failed), `zig build compile-cuda-tests`, `zig build check-native-cuda-host`, `scripts/prepare.sh` (`fatbins native video`), the `scripts/harden.sh` boot gate, boot window self-check (1,176/1,176 widths 1–48), `tools/exact.py` (538 drafts accepted, bit-identical hashes), `tools/exact.py --pad 3000` (555 drafts accepted, bit-identical hashes), `tools/toolcheck.py` 3/3, `tools/visioncheck.py`, `tools/prompt_reuse.py 30000` (31,557 tokens cold in 11.39 s, follow-ups worst 99.3%), `tools/needle.py` (199,730 tokens, needle at 60%, prefill 81.02 s, found yes), `tools/context_boundary.py --context 262144` (16 checks), and `tools/bench_streams.py` (prose 1..5: 62.2 / 121.0 / 172.5 / 218.6 / 253.9 tok/s; code 1..5: 53.4 / 102.9 / 148.1 / 188.9 / 224.8 tok/s; prefill 4k..126k: 2,750 / 2,912 / 2,947 / 2,906 / 2,830 / 2,699 tok/s) all pass. Upstream v1.3.7
 fixes `TF_FLASHNEXT_PREFILL_MTP_LEAN=1` ([TensorFold#5358](https://github.com/ashhart/TensorFold/pull/5358), closing
 [TensorFold#5332](https://github.com/ashhart/TensorFold/issues/5332)), so the earlier lean-prefill fix patch is retired and `TF_FLASHNEXT_PREFILL_MTP_LEAN=1` stays on. A 6-arm per-knob A/B on `v1.3.7` (with cool and warm `0/0/0` baselines flanking the runs) confirms `TF_FLASHNEXT_PDL=1`, `TF_FLASHNEXT_FUSED_SPLIT=1`, and `TF_FLASHNEXT_ATTN_LANES=1` stay on together (+3.4% prose / +3.8% code at 5 streams vs warm `0/0/0`, prefill level within 0.3%).
 
@@ -207,7 +206,7 @@ cd Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold
 ./start.sh
 ```
 
-The first run builds the engine (TensorFold v1.3.7 plus `patches/`; the kernels are embedded in the binary) and
+The first run builds the engine (TensorFold v1.3.8 plus `patches/`; the kernels are embedded in the binary) and
 downloads the checkpoint if it is not already in the cache. Later starts load the weights. `start.sh` shows each
 step, runs a smoke test, prints `Qwen3.8-Flash-Next is now LIVE! on port 8888`, and returns you to the shell.
 
@@ -311,7 +310,7 @@ curl -s http://<spark-address>:8888/v1/chat/completions -H 'Content-Type: applic
 - **Per request:** up to `MAX_VIDEOS` clips (4) sharing `TENSORFOLD_VIDEO_TOKENS` (16,384 rows) between them, at most
   256 frames a clip. A clip's frame groups count against the same 50-group and 16,384-row budgets as images, so with
   everything at its defaults a request carries roughly 50 seconds of footage, its images included.
-- **Where it comes from:** the engine patch is [chai-md](https://github.com/chai-md)'s (#90), re-based onto v1.2.7 (and carried to v1.3.7) as
+- **Where it comes from:** the engine patch is [chai-md](https://github.com/chai-md)'s (#90), re-based onto v1.2.7 (and carried to v1.3.8) as
   `patches/0005`; the server side (`--vision-max-videos`, `--vision-video-tokens`, the video part, the sampler in
   `core/qwen_vl/video.zig`) is TensorFold's, and it is the same path the Triton host already runs.
 - **Not measured on a Spark yet:** the patch compiles (`zig build check-native-cuda-host`) and `zig build video` makes
@@ -360,11 +359,11 @@ the docker command and changes nothing.
 **`scripts/prepare.sh`:**
 
 1. Preflight: Docker, disk.
-2. The image `tensorfold-qwen38:v1.3.7-b336654`: TensorFold v1.3.7 (`TF_REF`) with every `patches/*.patch` applied, Zig 0.17.0, libjpeg-turbo and libwebp's decoder
+2. The image `tensorfold-qwen38:v1.3.8-fb00ac3`: TensorFold v1.3.8 (`TF_REF`) with every `patches/*.patch` applied, Zig 0.17.0, libjpeg-turbo and libwebp's decoder
    (built from checksummed sources), FFmpeg 9.0.2 and `libtfvideo.so` (`zig build video`, off the paths the server probes) and
-   the wheel's `libpdfium.so`, on `nvcr.io/nvidia/pytorch:26.07-py3`; the build runs `fatbins native video`. `libtfgrammar.so` is copied out of TensorFold's v1.3.7 release archive
+   the wheel's `libpdfium.so`, on `nvcr.io/nvidia/pytorch:26.07-py3`; the build runs `fatbins native video`. `libtfgrammar.so` is copied out of TensorFold's v1.3.8 release archive
    (SHA-256 pinned in `config.sh`, the same as the release's own `.sha256`). It tries a matching prebuilt image from GitHub
-   Container Registry first (`PULL=0` builds locally). No image of the v1.3.7 patch set is published yet, so the first run builds it; the v1.1.4 image
+   Container Registry first (`PULL=0` builds locally). No image of the v1.3.8 patch set is published yet, so the first run builds it; the v1.1.4 image
    (`v1.1.4-eab8582-4baf16137ecd`) stays in the registry.
 3. The checkpoint, at the pinned revision.
 4. A check that it is a `qwen4_exp` ModelOpt NVFP4 checkpoint and every shard present.
@@ -400,7 +399,7 @@ otherwise it removes the tag and leaves `$IMAGE` alone. Run it and the check you
 
 ```bash
 scripts/harden.sh                                    # ~1 min on a cached base
-trivy image --severity CRITICAL,HIGH tensorfold-qwen38:v1.3.7-b336654-hardened-<hash>   # your scanner, your counts
+trivy image --severity CRITICAL,HIGH tensorfold-qwen38:v1.3.8-fb00ac3-hardened-<hash>   # your scanner, your counts
 ```
 
 One expectation to set: the image does not get smaller. The purged files go into a later layer as whiteouts, so the base's
@@ -446,7 +445,7 @@ reserve"), `tools/exact.py`, `toolcheck.py` and `visioncheck.py` passed and deco
 `tools/prompt_reuse.py 30000` failed (a 32k-token follow-up resumed 4.7% of its prompt and prefilled again, 13.8 s). Multi-turn use then re-reads its history on
 every turn, so we left the default at 5. Each GiB the reserve gives up is a GiB of page cache the n-gram table loses, so it is not free. For more streams, lower `CONTEXT` instead: eight streams at 163,840 tokens need about 24 GiB (calculated from the sizes above, not run).
 
-**262,144 is the maximum window on this build.** The Flash Next CUDA engine of TensorFold v1.3.7 has no YaRN
+**262,144 is the maximum window on this build.** The Flash Next CUDA engine of TensorFold v1.3.8 has no YaRN
 extension: the family refuses a scaled rope (`families/flashnext/cuda_config.zig`), so the 1,048,576-token window the
 older recipes offered is not reachable here, and `start.sh` stops any larger setting. Restoring it needs engine
 support and a re-measurement (#89).
@@ -544,7 +543,7 @@ the model was still thinking.
   with `finish_reason: "stop"`, empty `content` and a cut `reasoning_content` ([#76](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/issues/76)).
   A client can treat a `stop` with empty `content` as a failed turn and retry with `enable_thinking: false`.
 - **`tool_choice: "required"`, a named function and structured output** are enforced by the engine's grammar library, `libtfgrammar.so` (xgrammar), which the image takes
-  prebuilt from TensorFold's v1.3.7 release archive. With thinking off, `required` still gives the model no room to reason before the call: the grammar forces a call from the
+  prebuilt from TensorFold's v1.3.8 release archive. With thinking off, `required` still gives the model no room to reason before the call: the grammar forces a call from the
   first token, and the function is then picked from that start. With many tools the pick can be less relevant than under `auto`. Keep thinking on, use `auto` with an
   instruction to call a tool, or name the function in `tool_choice`.
 
@@ -569,7 +568,7 @@ the model was still thinking.
 
 ## What the patches are
 
-`patches/*.patch` are this recipe's changes to TensorFold v1.3.7 (commit `b3366549`), applied with `git apply` in the checkout root by `scripts/prepare.sh`.
+`patches/*.patch` are this recipe's changes to TensorFold v1.3.8 (commit `fb00ac31`), applied with `git apply` in the checkout root by `scripts/prepare.sh`.
 Drafted replies are still checked: a drafted reply matches `"draft": false`.
 
 | Patch | What it does |
@@ -577,7 +576,7 @@ Drafted replies are still checked: a drafted reply matches `"draft": false`.
 | `0002` | image budget 16,384 tokens. NVIDIA's quantized vision tower (MXFP8 attention, NVFP4 MLP and merger decoded to bf16 at load) was patch `0001` up to v1.3.2; TensorFold loads it itself since v1.3.3 (`#3727`) |
 | `0003` | `--kv-cache fp8` for Flash Next (one rank, contiguous caches): five full 262,144-token windows fit where bf16 fits three. The fp8 attention reader keeps the next tile in registers, supports `TF_FLASHNEXT_ATTN_LANES=1`, and keeps the MTP head's own cache bf16 while the stream fits its charge (the v1.1.4 build's 0003 and 0005, rebased onto v1.2.7's paged and lane-batched attention) |
 | `0004` | prompt passes run the MXFP8 projections at or above `TF_FLASHNEXT_PROMPT_MX128` columns on a 128 x 128 tile (64 x 64 for calls of 128 rows or fewer) that folds the block scales into the weights: one fp32 sum over K, 1.4-1.65x the exact kernels, prefill +7-9%. Prompt rows leave the exact kernels' bits (within their rounding bound; a row's bytes never depend on its chunk, so replies stay exact across drafting and batching); `TF_FLASHNEXT_PROMPT_MX128=0` turns it off (the v1.1.4 build's 0006 and 0015) |
-| `0005` | video parts on the CUDA engine: Flash Next offers the template's `<\|video_pad\|>` groups to the server (the sampler and patchifier are TensorFold's `core/qwen_vl/video.zig`, the same the Triton host runs) and the shared media plan reads a group of video rows beside image rows. Nothing decodes a video until `VIDEO=1` puts `libtfvideo.so` on the loader's path (chai-md's [#90](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/pull/90), re-based onto v1.2.7 by MiaAI-Lab and carried to v1.3.7) |
+| `0005` | video parts on the CUDA engine: Flash Next offers the template's `<\|video_pad\|>` groups to the server (the sampler and patchifier are TensorFold's `core/qwen_vl/video.zig`, the same the Triton host runs) and the shared media plan reads a group of video rows beside image rows. Nothing decodes a video until `VIDEO=1` puts `libtfvideo.so` on the loader's path (chai-md's [#90](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/pull/90), re-based onto v1.2.7 by MiaAI-Lab and carried to v1.3.8) |
 | `0006` | prompt passes: the hyper-connection up-projection mixes its own rows in its epilogue (`fn_hc_up_mix_k32`, so the `[M, 10240]` up rows never reach memory) and the MXFP8 shared expert's down writes its slot directly. Same bits; `TF_FLASHNEXT_HC_UPMIX=0` restores the old path |
 | `0007` | the verify pass's `lm_head` in two exact stages (a provable bound with an exact BF16 fallback), composed with v1.3.7's batched `drawsMany`. Same bits; `TF_FLASHNEXT_HEAD_TWOSTAGE=0` restores the old path |
 | `0008` | opt-in W4A4: routed MoE `gate_up` of prompt passes on Blackwell's block-scaled FP4 mma (`sm_121a` `mxf4nvf4`). Changes the numbers (`tools/exact.py` hashes differ): `TF_FLASHNEXT_PROMPT_FP4_TC=1` turns it on, default `0` |
@@ -626,7 +625,7 @@ Whether the pieces that were not ported still matter is a measurement of the cur
 start.sh      set up (first run) and start the server
 stop.sh       stop it
 scripts/      prepare.sh, config.sh, harden.sh, publish-image.sh, banner.sh, ablit_view.py
-patches/      this recipe's changes, applied onto TensorFold v1.3.7 at TF_REF
+patches/      this recipe's changes, applied onto TensorFold v1.3.8 at TF_REF
 tools/        checks
 .github/      issue and pull request templates, GitHub Sponsors
 CREDITS.md    who and what this builds on
@@ -651,17 +650,17 @@ covers this repository's scripts only.
 ## Credits
 
 - **Engine:** [TensorFold](https://github.com/ashhart/TensorFold) and its Zig engine (`tensorfold-native`, release
-  [v1.3.7](https://github.com/ashhart/TensorFold/releases/tag/v1.3.7)) by Ash Hart ([ashhart](https://github.com/ashhart)) and the
+  [v1.3.8](https://github.com/ashhart/TensorFold/releases/tag/v1.3.8)) by Ash Hart ([ashhart](https://github.com/ashhart)) and the
   [TensorFold contributors](https://github.com/ashhart/TensorFold/graphs/contributors). The Flash Next CUDA engine this recipe builds on is TensorFold's own, written by Ash Hart and the TensorFold contributors.
 - **Zig CUDA serving path and CUDA family registry:** Jürgen Schmied ([jschmied](https://github.com/jschmied)), in
   [TensorFold PR #443](https://github.com/ashhart/TensorFold/pull/443)
   (commit [`59e77e8`](https://github.com/ashhart/TensorFold/commit/59e77e8f4b875ce0e863a8c896fc8e424bc539ac)).
-- **The patches in `patches/` (`0002` to `0004`, `0006` to `0013`):** written by MiaAI-Lab (Mia's AI Lab), MIT License (and `0014`–`0015` for the v1.3.7 Spark stack). They modify
+- **The patches in `patches/` (`0002` to `0004`, `0006` to `0013`):** written by MiaAI-Lab (Mia's AI Lab), MIT License (and `0014`–`0015` for the v1.3.8 Spark stack). They modify
   TensorFold's own Flash Next CUDA engine (code by Ash Hart and the TensorFold contributors, under TensorFold's licenses). The list, with where each
   idea comes from, is in [`CREDITS.md`](CREDITS.md): the image budget (0002; the retired 0001 loaded the quantized vision tower, upstream since v1.3.3), fp8 KV (0003; the format adapted from MiaAI-Lab's GLM recipe patch 0038)
   and the MXFP8 prompt tile (0004).
 - **Patch 0005 (video parts):** by [chai-md](https://github.com/chai-md) in
-  [#90](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/pull/90), re-based onto TensorFold v1.2.7 (now carried on v1.3.7) by MiaAI-Lab and
+  [#90](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/pull/90), re-based onto TensorFold v1.2.7 (now carried on v1.3.8) by MiaAI-Lab and
   MIT License like the rest of `patches/`.
   Several of the v1.1.4 build's patches (0004 to 0017) have been part of TensorFold since v1.2.7 in upstream's own form; upstream credits MiaAI-Lab for the K32
   expert staging it adapted from patch 0014.
