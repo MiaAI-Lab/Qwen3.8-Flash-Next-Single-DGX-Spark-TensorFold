@@ -1,9 +1,12 @@
 # Changelog
 
 Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:v1.2.7-93a2e93`, built by
-`scripts/prepare.sh` from TensorFold v1.2.7 (`93a2e93e`) plus `patches/` (0001 to 0013).
+`scripts/prepare.sh` from TensorFold v1.2.7 (`93a2e93e`) plus `patches/` (0001 to 0014).
 
 ## Unreleased
+
+**2026-12-16: patch 0014: Flash Next CUDA model-load/startup acceleration.**
+Startup no longer parses the checkpoint index and every shard header serially or leaves the host work between I/O and uploads unpipelined: rank weight bytes and the draft head dtype come from one streamed index pass and parallel shard-header scans; vision shard listing streams the index and opens shard headers in parallel; checkpoint reads use pinned staging with asynchronous/batched H2D copies where the platform supports them; host packing/quantization runs on worker threads, including the vision tower's quantized linears (up to 16 threads) and qmm lane packing (padded rows only zeroed; verified bit-identical to the old pack on randomized inputs including the 248,320-row head and MTP tables). Cold startup with the cleared page cache on the DGX Spark, at recipe defaults (--kv-cache fp8 --vision ..., the start.sh configuration), against current main (patches 0001-0013) as the baseline: 38.6s before to 14.3s after, a 2.7x cut (`Reply with OK` -> `OK`, `2+2` -> `2 + 2 = 4`, token hashes `9b3560a21927` / `75fddbac1ad4`); loaded weights and generation are unchanged. It also passes the extra `Rows4` argument in two CUDA tests left inconsistent by patch 0008, so a clean build compiles. The direct-read path is platform-adaptive: Linux keeps O_DIRECT with `MADV_WILLNEED`/`DONTNEED`; Windows maps the same calls to `CreateFileW(FILE_FLAG_NO_BUFFERING)` + `ReadFile`, reopens buffered on EINVAL, uses eight gather readers instead of four, and uses `PrefetchVirtualMemory`/`VirtualUnlock` for readahead and working-set release. The two platform implementations are delivered as one consolidated `0014` patch (one diff section per file, no duplicated hunks); all new branches test only Linux or Windows and no macOS/other-platform code is touched.
 
 **2026-11-30: patch 0013: opt-in bf16 MoE slots (`TF_FLASHNEXT_MOE_B16=1`, default off).**
 The prompt passes' MoE down kernels write every expert's fp32 output row (315 MB a 3,072-row layer) and the hyper-connection

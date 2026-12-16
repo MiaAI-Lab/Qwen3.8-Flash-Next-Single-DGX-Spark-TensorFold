@@ -1,0 +1,3038 @@
+diff --git a/zig/kernels/cuda/modelopt_pack.cu b/zig/kernels/cuda/modelopt_pack.cu
+index 000c834..b2af4f7 100644
+--- a/zig/kernels/cuda/modelopt_pack.cu
++++ b/zig/kernels/cuda/modelopt_pack.cu
+@@ -10,6 +10,11 @@ __device__ __forceinline__ int kin(int lane, int b) {
+   return 16 * (p / 16) + 2 * ((p % 16) / 4) + p % 2 + 8 * ((p % 4) / 2);
+ }
+ 
++// The little-endian word of `b` at byte `o` (core.nvfp4_csf's wordOf).
++__device__ __forceinline__ uint32_t word4(const uint8_t* b, size_t o) {
++  return (uint32_t)b[o] | ((uint32_t)b[o + 1] << 8) | ((uint32_t)b[o + 2] << 16) | ((uint32_t)b[o + 3] << 24);
++}
++
+ }  // namespace
+ 
+ // e4m3 codes [n, k] into [npad/64][k/64][8][32][2][8] bytes, rows past n zero (fp8.packCodes).
+@@ -106,3 +111,34 @@ extern "C" __global__ void __launch_bounds__(144) tf_pack_fp4_experts(const uint
+     dst[w] = word;
+   }
+ }
++
++// The CSF fixed planes [E] of (rows/16)*(16+8*cols) bytes as e4m3 scales [E][rows][cols], before the exceptions (nvfp4_csf.Plane.decode).
++extern "C" __global__ void __launch_bounds__(256) tf_csf_decode_fixed(const uint8_t* __restrict__ fixed, uint8_t* __restrict__ out,
++                                                                      int rows, int cols) {
++  const long long stride = 16 + 8LL * cols;
++  const long long per = (rows / 16) * stride;      // one expert's fixed plane
++  const long long total = (long long)rows * cols;  // its scale bytes
++  const uint8_t* fx = fixed + (long long)blockIdx.y * per;
++  uint8_t* o = out + (long long)blockIdx.y * total;
++  for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (long long)gridDim.x * blockDim.x) {
++    const int row = (int)(i / cols), c = (int)(i % cols);
++    const long long slab = (row / 16) * stride;
++    const uint8_t base = fx[slab + row % 16];
++    const uint8_t byte = fx[slab + 16 + (row % 16) * (cols / 2) + c / 2];
++    o[i] = (uint8_t)(base + ((c & 1) ? (byte >> 4) : (byte & 15)));
++  }
++}
++
++// The CSF exception entries: `counts[e]` 4-byte entries at `starts[e]` from `exc` write over their scale positions.
++extern "C" __global__ void __launch_bounds__(256) tf_csf_decode_exceptions(const uint8_t* __restrict__ exc, const int* __restrict__ starts,
++                                                                           const int* __restrict__ counts, uint8_t* __restrict__ out,
++                                                                           int rows, int cols) {
++  const long long e = blockIdx.y;
++  uint8_t* o = out + e * (long long)rows * cols;
++  const uint8_t* ex = exc + (long long)starts[e] * 4;
++  const int cnt = counts[e];
++  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < cnt; i += gridDim.x * blockDim.x) {
++    const uint32_t entry = word4(ex, (size_t)i * 4);
++    o[entry & 0xffffff] = (uint8_t)(entry >> 24);
++  }
++}
+diff --git a/zig/src/core/checkpoint.zig b/zig/src/core/checkpoint.zig
+index 9aeea75..8f1f4da 100644
+--- a/zig/src/core/checkpoint.zig
++++ b/zig/src/core/checkpoint.zig
+@@ -14,6 +14,64 @@ pub const Ahead = prefetching.Ahead;
+ pub const max_readers = prefetching.max_readers;
+ pub const loadReaders = prefetching.configured;
+ 
++/// The index's unique shard names in weight-map order, streamed without materializing the map.
++/// Caller owns each name (free with gpa) and the list.
++pub fn indexShardNames(gpa: std.mem.Allocator, io: Io, dir: []const u8) !std.ArrayList([]u8) {
++    const index = try std.fs.path.join(gpa, &.{ dir, "model.safetensors.index.json" });
++    defer gpa.free(index);
++    const text = try Io.Dir.cwd().readFileAlloc(io, index, gpa, .limited(64 << 20));
++    defer gpa.free(text);
++    var names: std.ArrayList([]u8) = .empty;
++    errdefer {
++        for (names.items) |n| gpa.free(n);
++        names.deinit(gpa);
++    }
++    var seen: std.StringHashMapUnmanaged(void) = .empty;
++    defer seen.deinit(gpa);
++    var scratch = std.heap.ArenaAllocator.init(gpa);
++    defer scratch.deinit();
++    const sa = scratch.allocator();
++    var scanner = std.json.Scanner.initCompleteInput(sa, text);
++    defer scanner.deinit();
++    if (try scanner.next() != .object_begin) return error.BadIndex;
++    var mapped = false;
++    while (true) {
++        const key = switch (try scanner.nextAlloc(sa, .alloc_if_needed)) {
++            .object_end => break,
++            .string => |s| s,
++            .allocated_string => |s| s,
++            else => return error.BadIndex,
++        };
++        if (!std.mem.eql(u8, key, "weight_map")) {
++            try scanner.skipValue();
++            continue;
++        }
++        mapped = true;
++        if (try scanner.next() != .object_begin) return error.BadIndex;
++        while (true) {
++            switch (try scanner.nextAlloc(sa, .alloc_if_needed)) {
++                .object_end => break,
++                .string, .allocated_string => {},
++                else => return error.BadIndex,
++            }
++            const shard = switch (try scanner.nextAlloc(sa, .alloc_if_needed)) {
++                .string => |s| s,
++                .allocated_string => |s| s,
++                else => return error.BadIndex,
++            };
++            if (!index_format.shardName(shard)) return error.BadIndex;
++            const gop = try seen.getOrPut(gpa, shard);
++            if (gop.found_existing) continue;
++            const own = try gpa.dupe(u8, shard);
++            errdefer gpa.free(own);
++            try names.append(gpa, own);
++            gop.key_ptr.* = own;
++        }
++    }
++    if (!mapped) return error.BadIndex;
++    return names;
++}
++
+ /// The checkpoint's shard paths by name: model.safetensors.index.json's weight map, else every model*.safetensors.
+ pub fn shardFiles(gpa: std.mem.Allocator, io: Io, dir: []const u8) ![][:0]u8 {
+     var names: std.ArrayList([:0]u8) = .empty;
+@@ -21,18 +79,13 @@ pub fn shardFiles(gpa: std.mem.Allocator, io: Io, dir: []const u8) ![][:0]u8 {
+         for (names.items) |n| gpa.free(n);
+         names.deinit(gpa);
+     }
+-    const index = try std.fs.path.join(gpa, &.{ dir, "model.safetensors.index.json" });
+-    defer gpa.free(index);
+-    if (Io.Dir.cwd().readFileAlloc(io, index, gpa, .limited(1 << 26))) |text| {
+-        defer gpa.free(text);
+-        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
+-        defer parsed.deinit();
+-        var seen: std.StringHashMapUnmanaged(void) = .empty;
+-        defer seen.deinit(gpa);
+-        var it = (try index_format.weightMap(parsed.value)).iterator();
+-        while (it.next()) |e| {
+-            const file = e.value_ptr.string;
+-            if ((try seen.getOrPut(gpa, file)).found_existing) continue;
++    if (indexShardNames(gpa, io, dir)) |found| {
++        var shards = found;
++        defer {
++            for (shards.items) |s| gpa.free(s);
++            shards.deinit(gpa);
++        }
++        for (shards.items) |file| {
+             try names.ensureUnusedCapacity(gpa, 1);
+             names.appendAssumeCapacity(try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir, file }, 0));
+         }
+@@ -93,7 +146,44 @@ pub const Checkpoint = struct {
+         var ck: Checkpoint = .{ .gpa = gpa, .io = io };
+         errdefer ck.close();
+         try ck.files.ensureTotalCapacityPrecise(gpa, paths.len);
+-        for (paths) |p| ck.files.appendAssumeCapacity(try st.File.openPrefixes(gpa, io, p, prefixes));
++        const Slot = struct {
++            gpa: std.mem.Allocator,
++            io: Io,
++            path: [:0]const u8,
++            prefixes: []const []const u8,
++            file: ?st.File = null,
++            err: ?anyerror = null,
++
++            fn run(s: *@This()) void {
++                s.file = st.File.openPrefixes(s.gpa, s.io, s.path, s.prefixes) catch |e| {
++                    s.err = e;
++                    return;
++                };
++            }
++        };
++        const slots = try gpa.alloc(Slot, paths.len);
++        defer gpa.free(slots);
++        for (paths, slots) |path, *slot| slot.* = .{ .gpa = gpa, .io = io, .path = path, .prefixes = prefixes };
++        errdefer for (slots) |*slot| if (slot.file) |*f| f.close(io);
++        const workers = 16;
++        const nthreads: usize = if (slots.len > 1) @min(@min(std.Thread.getCpuCount() catch 1, workers), slots.len) else 1;
++        if (nthreads <= 1) {
++            for (slots) |*slot| slot.run();
++        } else {
++            var handles: [workers]?std.Thread = @splat(null);
++            for (1..nthreads) |t| handles[t] = std.Thread.spawn(.{}, Slot.run, .{&slots[t]}) catch blk: {
++                slots[t].run();
++                break :blk null;
++            };
++            for (nthreads..slots.len) |i| slots[i].run();
++            slots[0].run();
++            for (handles[1..nthreads]) |h| if (h) |th| th.join();
++        }
++        for (slots) |*slot| {
++            if (slot.err) |e| return e;
++            ck.files.appendAssumeCapacity(slot.file.?);
++            slot.file = null;
++        }
+         return ck;
+     }
+ 
+diff --git a/zig/src/core/direct_io.zig b/zig/src/core/direct_io.zig
+index d61c9cd..9720fee 100644
+--- a/zig/src/core/direct_io.zig
++++ b/zig/src/core/direct_io.zig
+@@ -23,16 +23,18 @@ pub fn fits(bytes: usize) usize {
+ pub const File = struct {
+     fd: platform.c.fd_t,
+     direct: bool,
++    /// Kept so a direct read a file system refuses can be retried on a buffered descriptor of the same file.
++    path: [:0]const u8 = "",
+ 
+     /// `path` read-only, direct when its file system allows it, else through the page cache.
+     pub fn open(path: [:0]const u8) !File {
+         if (builtin.os.tag == .linux or builtin.os.tag == .windows) {
+             const fd = platform.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECT = true });
+-            if (fd >= 0) return .{ .fd = fd, .direct = true };
++            if (fd >= 0) return .{ .fd = fd, .direct = true, .path = path };
+         }
+         const fd = platform.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+         if (fd < 0) return error.FileNotFound;
+-        return .{ .fd = fd, .direct = false };
++        return .{ .fd = fd, .direct = false, .path = path };
+     }
+ 
+     pub fn close(f: *File) void {
+@@ -56,19 +58,26 @@ fn readAt(f: File, buf: Buffer, offset: u64, len: usize, ctx: *anyopaque, pread:
+     const want: usize = @intCast(offset + len - lo);
+     const whole = span(offset, len);
+     if (whole > buf.len) return error.BufferTooSmall;
++    var fd = f.fd; // a refused direct read may switch this one call to a buffered descriptor
+     var aligned = f.direct;
+     var got: usize = 0;
+     while (got < want) {
+-        // A short O_DIRECT read is retried from the last 4 KiB boundary so the next pread stays aligned.
++        // A short direct read is retried from the last 4 KiB boundary so the next pread stays aligned.
+         const at: usize = if (aligned) std.mem.alignBackward(usize, got, alignment) else got;
+         const ask = whole - at;
+-        const n = pread(ctx, f.fd, buf.ptr + at, ask, lo + @as(u64, @intCast(at)));
++        const n = pread(ctx, fd, buf.ptr + at, ask, lo + @as(u64, @intCast(at)));
+         if (n < 0) {
+             const e = platform.c.errno(n);
+             if (e == .INTR) continue;
+-            // a file system that took the O_DIRECT open can still refuse its reads: the file goes through the cache
+-            if (builtin.os.tag == .linux and e == .INVAL and aligned) {
+-                try buffered(f.fd);
++            // a file system that took the direct open can still refuse its reads: the file goes through the cache.
++            // Linux can clear O_DIRECT on the same descriptor; Windows must reopen without FILE_FLAG_NO_BUFFERING.
++            if (e == .INVAL and aligned and (builtin.os.tag == .linux or builtin.os.tag == .windows)) {
++                if (builtin.os.tag == .windows) {
++                    const plain = platform.c.open(f.path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
++                    if (plain < 0) return error.ReadFailed;
++                    _ = platform.c.close(fd);
++                    fd = plain;
++                } else try buffered(fd);
+                 aligned = false;
+                 continue;
+             }
+diff --git a/zig/src/core/proposal_row_storage.zig b/zig/src/core/proposal_row_storage.zig
+index c891962..b924b87 100644
+--- a/zig/src/core/proposal_row_storage.zig
++++ b/zig/src/core/proposal_row_storage.zig
+@@ -61,6 +61,12 @@ pub fn Views(comptime ScoreView: type) type {
+             pub fn price(s: Source, a: *const pv.Artifact, tile: u32) !usize {
+                 return (try s.layout(a, tile)).bytes;
+             }
++            /// Validated row view of the stored planes in `a.ids()` order, without copying: for callers that consume each row once.
++            pub const View = struct { codes: Plane, ids: []const u32, row: usize };
++            pub fn view(s: Source, a: *const pv.Artifact, tile: u32) !View {
++                const l = try s.layout(a, tile);
++                return .{ .codes = s.codes, .ids = a.ids(), .row = l.row };
++            }
+             pub fn extract(s: Source, gpa: std.mem.Allocator, a: *const pv.Artifact, tile: u32, budget: usize) !Owned {
+                 const l = try s.layout(a, tile);
+                 if (l.bytes > budget) return error.ProposalRowBudget;
+diff --git a/zig/src/core/safetensors.zig b/zig/src/core/safetensors.zig
+index 42dde28..105a98b 100644
+--- a/zig/src/core/safetensors.zig
++++ b/zig/src/core/safetensors.zig
+@@ -2,6 +2,8 @@
+ 
+ const std = @import("std");
+ const Io = std.Io;
++const builtin = @import("builtin");
++const platform = @import("sys");
+ pub const index = @import("checkpoint_index.zig");
+ pub const max_header_bytes = 100_000_000;
+ 
+@@ -82,44 +84,329 @@ pub const ParseOptions = struct {
+     unsupported: enum { refuse, omit } = .refuse,
+ };
+ 
+-/// `parseHeaderPrefixes` with the unsupported layouts' refusal a choice; every entry kept is checked the same way.
+-pub fn parseHeaderOptions(arena: std.mem.Allocator, json: []const u8, data_len: usize, options: ParseOptions) !Header {
+-    if (json.len > max_header_bytes) return error.BadSafetensors;
+-    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
+-    if (parsed != .object) return error.BadSafetensors;
+-    var out: Header = .empty;
+-    var it = parsed.object.iterator();
+-    while (it.next()) |kv| {
+-        if (std.mem.eql(u8, kv.key_ptr.*, "__metadata__")) continue;
+-        if (options.prefixes.len > 0) {
+-            for (options.prefixes) |p| {
+-                if (std.mem.startsWith(u8, kv.key_ptr.*, p)) break;
+-            } else continue;
++/// A minimal JSON cursor for safetensors headers: builds the index directly instead of a
++/// std.json.Value AST (a checkpoint shard carries ~23k entries; the AST parse cost ~100 ms/shard).
++const JsonCursor = struct {
++    text: []const u8,
++    i: usize = 0,
++
++    fn ws(self: *JsonCursor) void {
++        while (self.i < self.text.len) : (self.i += 1) switch (self.text[self.i]) {
++            ' ', '\t', '\n', '\r' => {},
++            else => break,
++        };
++    }
++
++    fn have(self: *JsonCursor, ch: u8) bool {
++        self.ws();
++        return self.i < self.text.len and self.text[self.i] == ch;
++    }
++
++    fn take(self: *JsonCursor, ch: u8) bool {
++        if (!self.have(ch)) return false;
++        self.i += 1;
++        return true;
++    }
++
++    fn expect(self: *JsonCursor, ch: u8) !void {
++        if (!self.take(ch)) return error.BadSafetensors;
++    }
++
++    fn hex4(self: *JsonCursor) !u21 {
++        if (self.i + 4 > self.text.len) return error.BadSafetensors;
++        var v: u21 = 0;
++        for (self.text[self.i..][0..4]) |c| {
++            const d: u21 = switch (c) {
++                '0'...'9' => c - '0',
++                'a'...'f' => c - 'a' + 10,
++                'A'...'F' => c - 'A' + 10,
++                else => return error.BadSafetensors,
++            };
++            v = (v << 4) | d;
++        }
++        self.i += 4;
++        return v;
++    }
++
++    /// Decodes one JSON string into `arena` (keys and dtype names outlive the parse).
++    fn string(self: *JsonCursor, arena: std.mem.Allocator) ![]const u8 {
++        try self.expect('"');
++        const start = self.i;
++        while (self.i < self.text.len) : (self.i += 1) {
++            const ch = self.text[self.i];
++            if (ch == '"') {
++                const s = try arena.dupe(u8, self.text[start..self.i]);
++                self.i += 1;
++                return s;
++            }
++            if (ch == '\\') break;
++            if (ch < 0x20) return error.BadSafetensors;
++        }
++        if (self.i >= self.text.len) return error.BadSafetensors;
++        var buf: std.ArrayList(u8) = .empty;
++        try buf.appendSlice(arena, self.text[start..self.i]);
++        while (self.i < self.text.len) {
++            const ch = self.text[self.i];
++            if (ch == '"') {
++                self.i += 1;
++                return buf.toOwnedSlice(arena);
++            }
++            if (ch == '\\') {
++                self.i += 1;
++                if (self.i >= self.text.len) return error.BadSafetensors;
++                const esc = self.text[self.i];
++                self.i += 1;
++                switch (esc) {
++                    '"', '\\', '/' => try buf.append(arena, esc),
++                    'b' => try buf.append(arena, 0x08),
++                    'f' => try buf.append(arena, 0x0c),
++                    'n' => try buf.append(arena, '\n'),
++                    'r' => try buf.append(arena, '\r'),
++                    't' => try buf.append(arena, '\t'),
++                    'u' => {
++                        var code = try self.hex4();
++                        if (code >= 0xd800 and code <= 0xdbff) {
++                            if (self.i + 2 > self.text.len or self.text[self.i] != '\\' or self.text[self.i + 1] != 'u') return error.BadSafetensors;
++                            self.i += 2;
++                            const low = try self.hex4();
++                            if (low < 0xdc00 or low > 0xdfff) return error.BadSafetensors;
++                            code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
++                        } else if (code >= 0xdc00 and code <= 0xdfff) return error.BadSafetensors;
++                        var enc: [4]u8 = undefined;
++                        const n = std.unicode.utf8Encode(@intCast(code), &enc) catch return error.BadSafetensors;
++                        try buf.appendSlice(arena, enc[0..n]);
++                    },
++                    else => return error.BadSafetensors,
++                }
++            } else {
++                if (ch < 0x20) return error.BadSafetensors;
++                try buf.append(arena, ch);
++                self.i += 1;
++            }
++        }
++        return error.BadSafetensors;
++    }
++
++    fn skipString(self: *JsonCursor) !void {
++        try self.expect('"');
++        while (self.i < self.text.len) {
++            const ch = self.text[self.i];
++            if (ch == '"') {
++                self.i += 1;
++                return;
++            }
++            if (ch == '\\') {
++                self.i += 1;
++                if (self.i >= self.text.len) return error.BadSafetensors;
++                const esc = self.text[self.i];
++                self.i += 1;
++                switch (esc) {
++                    '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => {},
++                    'u' => _ = try self.hex4(),
++                    else => return error.BadSafetensors,
++                }
++            } else {
++                if (ch < 0x20) return error.BadSafetensors;
++                self.i += 1;
++            }
+         }
+-        if (kv.value_ptr.* != .object) return error.BadSafetensors;
+-        const o = kv.value_ptr.object;
+-        const dtype = DType.parse(str(o.get("dtype")) orelse return error.BadSafetensors) orelse {
+-            if (options.unsupported == .omit) continue;
++        return error.BadSafetensors;
++    }
++
++    fn skipNumber(self: *JsonCursor) !void {
++        if (self.text[self.i] == '-') self.i += 1;
++        if (self.i >= self.text.len) return error.BadSafetensors;
++        if (self.text[self.i] == '0') {
++            self.i += 1;
++        } else if (self.text[self.i] >= '1' and self.text[self.i] <= '9') {
++            self.i += 1;
++            while (self.i < self.text.len and std.ascii.isDigit(self.text[self.i])) self.i += 1;
++        } else return error.BadSafetensors;
++        if (self.i < self.text.len and self.text[self.i] == '.') {
++            self.i += 1;
++            if (self.i >= self.text.len or !std.ascii.isDigit(self.text[self.i])) return error.BadSafetensors;
++            while (self.i < self.text.len and std.ascii.isDigit(self.text[self.i])) self.i += 1;
++        }
++        if (self.i < self.text.len and (self.text[self.i] == 'e' or self.text[self.i] == 'E')) {
++            self.i += 1;
++            if (self.i < self.text.len and (self.text[self.i] == '+' or self.text[self.i] == '-')) self.i += 1;
++            if (self.i >= self.text.len or !std.ascii.isDigit(self.text[self.i])) return error.BadSafetensors;
++            while (self.i < self.text.len and std.ascii.isDigit(self.text[self.i])) self.i += 1;
++        }
++    }
++
++    fn skipValue(self: *JsonCursor, depth: usize) !void {
++        if (depth > 64) return error.BadSafetensors;
++        self.ws();
++        if (self.i >= self.text.len) return error.BadSafetensors;
++        switch (self.text[self.i]) {
++            '"' => try self.skipString(),
++            '{' => {
++                self.i += 1;
++                if (self.take('}')) return;
++                while (true) {
++                    self.ws();
++                    try self.skipString();
++                    try self.expect(':');
++                    try self.skipValue(depth + 1);
++                    if (self.take(',')) continue;
++                    try self.expect('}');
++                    return;
++                }
++            },
++            '[' => {
++                self.i += 1;
++                if (self.take(']')) return;
++                while (true) {
++                    try self.skipValue(depth + 1);
++                    if (self.take(',')) continue;
++                    try self.expect(']');
++                    return;
++                }
++            },
++            't' => {
++                if (!std.mem.startsWith(u8, self.text[self.i..], "true")) return error.BadSafetensors;
++                self.i += 4;
++            },
++            'f' => {
++                if (!std.mem.startsWith(u8, self.text[self.i..], "false")) return error.BadSafetensors;
++                self.i += 5;
++            },
++            'n' => {
++                if (!std.mem.startsWith(u8, self.text[self.i..], "null")) return error.BadSafetensors;
++                self.i += 4;
++            },
++            '-', '0'...'9' => try self.skipNumber(),
++            else => return error.BadSafetensors,
++        }
++    }
++
++    /// A non-negative JSON integer (no fraction/exponent), the only form shapes and offsets take.
++    fn uint(self: *JsonCursor) !usize {
++        self.ws();
++        if (self.i >= self.text.len) return error.BadSafetensors;
++        const start = self.i;
++        if (self.text[self.i] == '0') {
++            self.i += 1;
++        } else if (self.text[self.i] >= '1' and self.text[self.i] <= '9') {
++            self.i += 1;
++            while (self.i < self.text.len and std.ascii.isDigit(self.text[self.i])) self.i += 1;
++        } else return error.BadSafetensors;
++        if (self.i < self.text.len and (self.text[self.i] == '.' or self.text[self.i] == 'e' or self.text[self.i] == 'E')) return error.BadSafetensors;
++        return std.fmt.parseInt(usize, self.text[start..self.i], 10) catch return error.BadSafetensors;
++    }
++
++    /// One tensor entry after `{`: dtype, shape and data_offsets in any order; other fields skipped.
++    fn entry(self: *JsonCursor, arena: std.mem.Allocator, data_len: usize, options: ParseOptions) !?Entry {
++        var dtype: ?DType = null;
++        var dtype_seen = false;
++        var dtype_supported = false;
++        var shape: [max_rank]usize = @splat(1);
++        var rank: usize = 0;
++        var shape_seen = false;
++        var shape_too_high = false;
++        var begin: usize = 0;
++        var end: usize = 0;
++        var offsets_seen = false;
++        if (!self.take('}')) {
++            while (true) {
++                self.ws();
++                const fname = try self.string(arena);
++                try self.expect(':');
++                if (std.mem.eql(u8, fname, "dtype")) {
++                    dtype_seen = true;
++                    if (!self.have('"')) return error.BadSafetensors;
++                    const dt = try self.string(arena);
++                    dtype = DType.parse(dt);
++                    dtype_supported = dtype != null;
++                } else if (std.mem.eql(u8, fname, "shape")) {
++                    shape_seen = true;
++                    try self.expect('[');
++                    rank = 0;
++                    if (!self.take(']')) {
++                        while (true) {
++                            const v = try self.uint();
++                            if (rank < max_rank) shape[rank] = v else shape_too_high = true;
++                            rank += 1;
++                            if (self.take(',')) continue;
++                            try self.expect(']');
++                            break;
++                        }
++                    }
++                } else if (std.mem.eql(u8, fname, "data_offsets")) {
++                    offsets_seen = true;
++                    try self.expect('[');
++                    var n_offs: usize = 0;
++                    if (!self.take(']')) {
++                        while (true) {
++                            const v = try self.uint();
++                            if (n_offs == 0) begin = v else if (n_offs == 1) end = v;
++                            n_offs += 1;
++                            if (n_offs > 2) return error.BadSafetensors;
++                            if (self.take(',')) continue;
++                            try self.expect(']');
++                            break;
++                        }
++                    }
++                    if (n_offs != 2) return error.BadSafetensors;
++                } else {
++                    try self.skipValue(1);
++                }
++                if (self.take(',')) continue;
++                try self.expect('}');
++                break;
++            }
++        }
++        if (!dtype_seen) return error.BadSafetensors;
++        if (!dtype_supported or dtype == null) {
++            if (options.unsupported == .omit) return null;
+             return error.UnsupportedDType;
+-        };
+-        const shape = list(o.get("shape")) orelse return error.BadSafetensors;
+-        if (shape.len > max_rank) {
+-            if (options.unsupported == .omit) continue;
+-            return error.RankTooHigh;
+         }
+-        var e: Entry = .{ .dtype = dtype, .rank = @intCast(shape.len), .shape = @splat(1), .begin = 0, .end = 0 };
+-        var n: usize = dtype.size();
+-        for (shape, 0..) |d, i| {
+-            e.shape[i] = uint(d) orelse return error.BadSafetensors;
+-            n = std.math.mul(usize, n, e.shape[i]) catch return error.BadSafetensors;
++        if (!shape_seen) return error.BadSafetensors;
++        if (shape_too_high or rank > max_rank) {
++            if (options.unsupported == .omit) return null;
++            return error.RankTooHigh;
+         }
+-        const offs = list(o.get("data_offsets")) orelse return error.BadSafetensors;
+-        if (offs.len != 2) return error.BadSafetensors;
+-        e.begin = uint(offs[0]) orelse return error.BadSafetensors;
+-        e.end = uint(offs[1]) orelse return error.BadSafetensors;
++        if (!offsets_seen) return error.BadSafetensors;
++        var e: Entry = .{ .dtype = dtype.?, .rank = @intCast(rank), .shape = shape, .begin = begin, .end = end };
++        var n: usize = e.dtype.size();
++        for (shape[0..rank]) |d| n = std.math.mul(usize, n, d) catch return error.BadSafetensors;
+         if (e.end < e.begin or e.end - e.begin != n or e.end > data_len) return error.BadSafetensors;
+-        try out.put(arena, kv.key_ptr.*, e);
++        return e;
++    }
++};
++
++/// `parseHeaderPrefixes` with the unsupported layouts' refusal a choice; every entry kept is checked the same way.
++pub fn parseHeaderOptions(arena: std.mem.Allocator, json: []const u8, data_len: usize, options: ParseOptions) !Header {
++    if (json.len > max_header_bytes) return error.BadSafetensors;
++    var cur = JsonCursor{ .text = json };
++    try cur.expect('{');
++    var out: Header = .empty;
++    if (!cur.take('}')) {
++        while (true) {
++            cur.ws();
++            const key = try cur.string(arena);
++            try cur.expect(':');
++            const skip = std.mem.eql(u8, key, "__metadata__") or blk: {
++                if (options.prefixes.len == 0) break :blk false;
++                for (options.prefixes) |p| {
++                    if (std.mem.startsWith(u8, key, p)) break :blk false;
++                }
++                break :blk true;
++            };
++            if (skip) {
++                try cur.skipValue(0);
++            } else {
++                try cur.expect('{');
++                if (try cur.entry(arena, data_len, options)) |e| try out.put(arena, key, e);
++            }
++            if (cur.take(',')) continue;
++            try cur.expect('}');
++            break;
++        }
+     }
++    cur.ws();
++    if (cur.i != json.len) return error.BadSafetensors;
+     const ranges = try arena.dupe(Entry, out.values());
+     defer arena.free(ranges);
+     std.mem.sort(Entry, ranges, {}, struct {
+@@ -136,25 +423,6 @@ pub fn parseHeaderOptions(arena: std.mem.Allocator, json: []const u8, data_len:
+     return out;
+ }
+ 
+-fn str(v: ?std.json.Value) ?[]const u8 {
+-    const x = v orelse return null;
+-    return if (x == .string) x.string else null;
+-}
+-
+-fn list(v: ?std.json.Value) ?[]const std.json.Value {
+-    const x = v orelse return null;
+-    return if (x == .array) x.array.items else null;
+-}
+-
+-/// A non-negative JSON integer, as `zig/src/cluster/checkpoint.zig` reads one; one past i64 arrives as a number string.
+-fn uint(v: std.json.Value) ?usize {
+-    return switch (v) {
+-        .integer => |i| std.math.cast(usize, i),
+-        .number_string => |s| std.fmt.parseInt(usize, s, 10) catch null,
+-        else => null,
+-    };
+-}
+-
+ /// One tensor's bytes in a mapped file (they live as long as the file).
+ pub const Tensor = struct {
+     dtype: DType,
+@@ -255,16 +523,20 @@ pub const File = struct {
+         self.* = undefined;
+     }
+ 
+-    /// The file's pages out of the mapping and the page cache (unified memory needs the room); Linux only, refaults.
++    /// The file's pages out of the mapping and the page cache (unified memory needs the room); refaults on demand.
+     pub fn release(self: *const File, scratch: std.mem.Allocator) void {
+         self.releaseExcept(&.{}, scratch);
+     }
+ 
+     /// `release`, with `keep`'s bytes (parts of this mapping read later) left in the pages they live in.
+     pub fn releaseExcept(self: *const File, keep: []const []const u8, scratch: std.mem.Allocator) void {
+-        if (@import("builtin").os.tag != .linux) return;
+-        // a map that fell back to a heap copy (no mmap) holds the only bytes: DONTNEED would zero them
+         const mem = self.map.memory;
++        if (builtin.os.tag == .windows) {
++            // a heap copy holds the only bytes; a Windows mapping stays valid and refaults after VirtualUnlock
++            if (self.map.section != null) windowsRelease(mem.ptr, mem.len, keep, scratch);
++            return;
++        }
++        if (builtin.os.tag != .linux) return;
+         // page-cache advice goes through checkpoint_drop, which holds it until every TP rank has loaded
+         if (self.map.section == null or keep.len == 0) {
+             if (self.map.section != null) _ = std.os.linux.madvise(mem.ptr, mem.len, std.os.linux.MADV.DONTNEED);
+@@ -291,6 +563,44 @@ pub const File = struct {
+     }
+ };
+ 
++/// Windows: drop every page of a mapping but `keep`'s; the bytes stay readable and refault if touched again.
++fn windowsRelease(map: [*]u8, map_len: usize, keep: []const []const u8, scratch: std.mem.Allocator) void {
++    if (keep.len == 0) {
++        platform.memory.release(map[0..map_len]);
++        return;
++    }
++    const page = std.heap.pageSize();
++    const base = @intFromPtr(map);
++    var spans: [8][2]usize = undefined;
++    const kept = if (keep.len <= spans.len) spans[0..keep.len] else scratch.alloc([2]usize, keep.len) catch {
++        platform.memory.release(map[0..map_len]);
++        return;
++    };
++    defer if (kept.len > spans.len) scratch.free(kept);
++    var n: usize = 0;
++    for (keep) |k| {
++        if (k.len == 0) continue;
++        const lo = @intFromPtr(k.ptr);
++        if (lo < base or lo + k.len > base + map_len) continue;
++        kept[n] = .{
++            std.mem.alignBackward(usize, lo - base, page),
++            @min(map_len, std.mem.alignForward(usize, lo - base + k.len, page)),
++        };
++        n += 1;
++    }
++    std.mem.sort([2]usize, kept[0..n], {}, struct {
++        fn less(_: void, x: [2]usize, y: [2]usize) bool {
++            return x[0] < y[0];
++        }
++    }.less);
++    var at: usize = 0;
++    for (kept[0..n]) |sp| {
++        if (sp[0] > at) platform.memory.release(map[at..sp[0]]);
++        at = @max(at, sp[1]);
++    }
++    if (at < map_len) platform.memory.release(map[at..map_len]);
++}
++
+ /// A mapped file's pages out of memory and its page cache, except the pages holding `keep`'s bytes.
+ fn dropExcept(
+     map: [*]u8,
+diff --git a/zig/src/cuda/driver.zig b/zig/src/cuda/driver.zig
+index 2ee2d53..97029af 100644
+--- a/zig/src/cuda/driver.zig
++++ b/zig/src/cuda/driver.zig
+@@ -16,9 +16,14 @@ pub const Driver = struct {
+     api: abi.Api,
+     /// cuFuncGetName (CUDA 12.3+; optional: an older driver opens without it): a failed launch names its kernel
+     func_name: ?FuncGetName = null,
++    /// cuMemcpyBatchAsync_v2 (CUDA 12.8+; optional: an older driver copies one by one): a load chunk's plane copies go up as one submission.
++    batch_copy: ?BatchCopy = null,
+ 
+     pub const FuncGetName = *const fn (*?[*:0]const u8, abi.Function) callconv(.c) abi.Result;
+ 
++    pub const BatchCopy = *const fn (dsts: [*]abi.DevicePtr, srcs: [*]?*const anyopaque, sizes: [*]usize, count: usize,
++        attrs: ?*const anyopaque, attrs_idxs: ?[*]const usize, num_attrs: usize, stream: abi.Stream) callconv(.c) abi.Result;
++
+     pub fn open() Error!Driver {
+         return openPath(platform.cuda_driver);
+     }
+@@ -35,7 +40,8 @@ pub const Driver = struct {
+                 return error.MissingSymbol;
+             };
+         }
+-        const d: Driver = .{ .lib = lib, .api = api, .func_name = lib.lookup(FuncGetName, "cuFuncGetName") };
++        const d: Driver = .{ .lib = lib, .api = api, .func_name = lib.lookup(FuncGetName, "cuFuncGetName"),
++            .batch_copy = lib.lookup(BatchCopy, "cuMemcpyBatchAsync_v2") };
+         try d.check(api.cuInit(0), "cuInit");
+         var buf: [256]u8 = undefined;
+         if (d.tooOld(&buf)) |why| {
+diff --git a/zig/src/cuda/fp8.zig b/zig/src/cuda/fp8.zig
+index f5e6529..b61e10a 100644
+--- a/zig/src/cuda/fp8.zig
++++ b/zig/src/cuda/fp8.zig
+@@ -16,17 +16,57 @@ fn kin(lane: usize, byte: usize) usize {
+     return 16 * (p / 16) + 2 * ((p % 16) / 4) + p % 2 + 8 * ((p % 4) / 2);
+ }
+ 
++const CodesJob = struct { out: []u8, codes: []const u8, n: usize, k: usize };
++
++fn packCodesTiles(j: *CodesJob, start_tile: usize, end_tile: usize) void {
++    const k = j.k;
++    const kg = k / group;
++    var tile = start_tile;
++    while (tile < end_tile) : (tile += 1) {
++        const t = tile / kg;
++        const g = tile % kg;
++        const base_out = tile * 4096;
++        const gcol = g * group;
++        var a: usize = 0;
++        while (a < 8) : (a += 1) {
++            const row_base = t * 64 + a * 8;
++            var lane: usize = 0;
++            while (lane < 32) : (lane += 1) {
++                const row = row_base + lane / 4;
++                const o = base_out + a * 512 + lane * 16;
++                if (row < j.n) {
++                    const c = row * k + gcol + 2 * (lane % 4);
++                    const p00: u16 = std.mem.readInt(u16, j.codes[c..][0..2], .little);
++                    const p01: u16 = std.mem.readInt(u16, j.codes[c + 8 ..][0..2], .little);
++                    const p02: u16 = std.mem.readInt(u16, j.codes[c + 16 ..][0..2], .little);
++                    const p03: u16 = std.mem.readInt(u16, j.codes[c + 24 ..][0..2], .little);
++                    const v0: u64 = @as(u64, p00) | (@as(u64, p01) << 16) | (@as(u64, p02) << 32) | (@as(u64, p03) << 48);
++                    std.mem.writeInt(u64, j.out[o..][0..8], v0, .little);
++                    const c1 = c + 32;
++                    const p10: u16 = std.mem.readInt(u16, j.codes[c1..][0..2], .little);
++                    const p11: u16 = std.mem.readInt(u16, j.codes[c1 + 8 ..][0..2], .little);
++                    const p12: u16 = std.mem.readInt(u16, j.codes[c1 + 16 ..][0..2], .little);
++                    const p13: u16 = std.mem.readInt(u16, j.codes[c1 + 24 ..][0..2], .little);
++                    const v1: u64 = @as(u64, p10) | (@as(u64, p11) << 16) | (@as(u64, p12) << 32) | (@as(u64, p13) << 48);
++                    std.mem.writeInt(u64, j.out[o + 8 ..][0..8], v1, .little);
++                } else {
++                    std.mem.writeInt(u64, j.out[o..][0..8], 0, .little);
++                    std.mem.writeInt(u64, j.out[o + 8 ..][0..8], 0, .little);
++                }
++            }
++        }
++    }
++}
++
+ /// e4m3 codes [n, k] in the kernel's order [npad/64][k/64][8][32][2][8], rows past n zero (linear._fragment_order).
++/// Threads split the 4 KiB output tiles (division-free inner loops; verified byte-exact against the old index walk).
+ pub fn packCodes(out: []u8, codes: []const u8, n: usize, k: usize) void {
+     const npad = padded(n);
+     std.debug.assert(out.len == npad * k and codes.len == n * k and k % group == 0);
+-    var i: usize = 0;
+-    for (0..npad / 64) |t| for (0..k / group) |g| for (0..8) |a| for (0..32) |lane| for (0..2) |h| for (0..8) |b| {
+-        const row = t * 64 + a * 8 + lane / 4;
+-        const col = g * group + h * 32 + kin(lane, b);
+-        out[i] = if (row < n) codes[row * k + col] else 0;
+-        i += 1;
+-    };
++    const tiles = out.len / 4096;
++    if (tiles == 0) return;
++    var job = CodesJob{ .out = out, .codes = codes, .n = n, .k = k };
++    qmmf.parallelRange(CodesJob, packCodesTiles, &job, tiles, 16, 8);
+ }
+ 
+ /// Block scales [ceil(n/128), ceil(k/128)] as kernel tiles [npad/64][k/64][64] of fp32, rows past n one (from_rows).
+diff --git a/zig/src/cuda/memory.zig b/zig/src/cuda/memory.zig
+index 0363ac8..32d61ec 100644
+--- a/zig/src/cuda/memory.zig
++++ b/zig/src/cuda/memory.zig
+@@ -196,6 +196,26 @@ pub const DeviceBuffer = struct {
+         try @import("copy_source.zig").synchronousCopy(self.d, dst, bytes, std.heap.page_allocator);
+     }
+ 
++    /// Upload bytes already resident in pinned host memory: one DMA, no staging copy. The stream sync
++    /// matches copy_source.syncChunk: an upload may return before the bytes have landed on this driver.
++    pub fn uploadPinned(self: DeviceBuffer, offset: usize, bytes: []const u8) Error!void {
++        const dst = try self.span(offset, bytes.len);
++        if (bytes.len == 0) return;
++        try self.d.check(self.d.api.cuMemcpyHtoD_v2(dst, bytes.ptr, bytes.len), "cuMemcpyHtoD pinned");
++        try @import("copy_source.zig").synchronizeStream(self.d, null);
++    }
++
++    /// Allocates and fills from pinned host bytes without copy_source's extra pageable bounce.
++    pub fn fromHostPinned(d: *const Driver, bytes: []const u8) Error!DeviceBuffer {
++        var b = try alloc(d, bytes.len);
++        b.uploadPinned(0, bytes) catch |e| {
++            @import("completion.zig").drain(d, .{ .d = d, .handle = null }, "an upload's default stream and context did not drain");
++            b.free();
++            return e;
++        };
++        return b;
++    }
++
+     /// Returns once the bytes have landed; an integrated GPU stages through this thread's pinned bounce.
+     pub fn download(self: DeviceBuffer, offset: usize, out: []u8) Error!void {
+         const src = try self.span(offset, out.len);
+diff --git a/zig/src/cuda/modelopt.zig b/zig/src/cuda/modelopt.zig
+index 4338ef4..974aaf8 100644
+--- a/zig/src/cuda/modelopt.zig
++++ b/zig/src/cuda/modelopt.zig
+@@ -16,6 +16,18 @@ const Stream = stream_.Stream;
+ /// Rows padded to whole 128-row blocks, as every lane format pads them.
+ pub const padded = nvfp4.padded;
+ 
++/// One Packer for the whole process: the same embedded fatbin must not pay `cuModuleLoadData` (~11 ms) again on every layer's load.
++/// The load path is one layer at a time, so the lock only serializes the odd concurrent caller; the module lives for the process.
++var packer_cache: ?Packer = null;
++var packer_mu: std.atomic.Mutex = .unlocked;
++
++pub fn cachedPacker(d: *const Driver) !*Packer {
++    while (!packer_mu.tryLock()) std.atomic.spinLoopHint();
++    defer packer_mu.unlock();
++    if (packer_cache == null) packer_cache = try Packer.load(d);
++    return &packer_cache.?;
++}
++
+ /// modelopt_pack.cu's kernels; each matches a host packer (fp8.packCodes, qmmf.packBf16, nvfp4.pack*, Nvfp4Experts).
+ pub const Packer = struct {
+     mod: Module,
+@@ -24,6 +36,8 @@ pub const Packer = struct {
+     fp4_words: Function,
+     fp4_scales: Function,
+     fp4_experts: Function,
++    csf_fixed: Function,
++    csf_exceptions: Function,
+ 
+     pub fn load(d: *const Driver) !Packer {
+         if (!kernels.available) return error.BuiltWithoutKernels;
+@@ -36,6 +50,8 @@ pub const Packer = struct {
+             .fp4_words = try mod.function("tf_pack_fp4_words"),
+             .fp4_scales = try mod.function("tf_pack_fp4_scales"),
+             .fp4_experts = try mod.function("tf_pack_fp4_experts"),
++            .csf_fixed = try mod.function("tf_csf_decode_fixed"),
++            .csf_exceptions = try mod.function("tf_csf_decode_exceptions"),
+         };
+     }
+ 
+@@ -79,6 +95,32 @@ pub const Packer = struct {
+         for ([_]usize{ n, ks, k0, k, parts, m }) |v| a.add(@as(i32, @intCast(v)));
+         try launch_.launch(p.fp4_experts, .{ .grid = .{ .x = @intCast(k / 32), .y = @intCast(n / 32), .z = @intCast(count) }, .block = .{ .x = 144 } }, s, &a);
+     }
++
++    /// `count` experts' CSF fixed planes, [E][(rows/16)*(16+8*cols)] at `fixed`, decoded in place as e4m3 scales [E][rows][cols] at `out`.
++    pub fn csfFixed(p: *const Packer, s: Stream, fixed: u64, out: u64, rows: usize, cols: usize, count: usize) !void {
++        var a: launch_.Args = .{};
++        a.add(fixed);
++        a.add(out);
++        a.add(@as(i32, @intCast(rows)));
++        a.add(@as(i32, @intCast(cols)));
++        var blocks = (rows * cols + 255) / 256;
++        if (blocks > 8192) blocks = 8192;
++        try launch_.launch(p.csf_fixed, .{ .grid = .{ .x = @intCast(blocks), .y = @intCast(count) }, .block = .{ .x = 256 } }, s, &a);
++    }
++
++    /// `count` experts' CSF exception entries: `counts[e]` 4-byte entries at `starts[e]` from `exc`, written over their scale positions at `out`.
++    pub fn csfExceptions(p: *const Packer, s: Stream, exc: u64, starts: u64, counts: u64, out: u64, rows: usize, cols: usize, count: usize, max_count: usize) !void {
++        var a: launch_.Args = .{};
++        a.add(exc);
++        a.add(starts);
++        a.add(counts);
++        a.add(out);
++        a.add(@as(i32, @intCast(rows)));
++        a.add(@as(i32, @intCast(cols)));
++        var blocks = max_count / 256 + 1;
++        if (blocks > 1024) blocks = 1024;
++        try launch_.launch(p.csf_exceptions, .{ .grid = .{ .x = @intCast(blocks), .y = @intCast(count) }, .block = .{ .x = 256 } }, s, &a);
++    }
+ };
+ 
+ /// The lane matmul's view of a packed per-tensor FP8 projection.
+diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
+index c42a612..f76c57f 100644
+--- a/zig/src/cuda/qmmf.zig
++++ b/zig/src/cuda/qmmf.zig
+@@ -400,20 +400,97 @@ pub const Lane = struct {
+     }
+ };
+ 
++/// One runner of `work` over [start, end): a job is stack-allocated by the caller, so spawning needs no allocation.
++fn RangeRunner(comptime Ctx: type, comptime work: fn (*Ctx, usize, usize) void) type {
++    return struct {
++        ctx: *Ctx,
++        start: usize,
++        end: usize,
++        fn run(self: @This()) void {
++            work(self.ctx, self.start, self.end);
++        }
++    };
++}
++
++/// Splits [0, total) into at most `max_threads` ranges of >= `min_chunk` and runs `work` on them (the repack loops write disjoint output indices).
++/// A spawn failure is not fatal: the main thread runs the range whose thread never started.
++pub fn parallelRange(comptime Ctx: type, comptime work: fn (*Ctx, usize, usize) void, ctx: *Ctx, total: usize, min_chunk: usize, max_threads: usize) void {
++    const max = 16;
++    var jobs: [max]RangeRunner(Ctx, work) = undefined;
++    var spawned: [max]?std.Thread = undefined;
++    for (&spawned) |*s| s.* = null;
++    const split: usize = @min(max, @min(max_threads, total / @max(1, min_chunk)));
++    if (split <= 1) return work(ctx, 0, total);
++    const per = (total + split - 1) / split;
++    const count = (total + per - 1) / per;
++    for (0..count) |t| {
++        jobs[t] = .{ .ctx = ctx, .start = t * per, .end = @min(total, t * per + per) };
++        spawned[t] = std.Thread.spawn(.{}, RangeRunner(Ctx, work).run, .{jobs[t]}) catch null;
++    }
++    for (spawned[0..count], 0..) |th, t| {
++        if (th) |thread| thread.join() else work(ctx, t * per, @min(total, t * per + per));
++    }
++}
++
++const Bf16Job = struct { out: []u16, w: []const u16, n: usize, k: usize };
++
++fn packBf16Range(j: *Bf16Job, start: usize, end: usize) void {
++    const k = j.k;
++    // One output index decomposes as i = ((tg * 8 + jj) * 4 + kt) * 128 + lane * 4 + e with the
++    // row/col mapping below; the quad loop walks it with pure increments so the hot loop is division free.
++    const single = struct {
++        fn one(job: *const Bf16Job, at: usize) void {
++            const kk = job.k;
++            const e = at % 4;
++            const lane = (at / 4) % 32;
++            const kt = (at / 128) % 4;
++            const jj = (at / 512) % 8;
++            const tg = at / 4096;
++            const row = (tg / (kk / group)) * 64 + jj * 8 + lane / 4;
++            const col = (tg % (kk / group)) * group + kt * 16 + 2 * (lane % 4) + (e & 1) + 8 * (e >> 1);
++            job.out[at] = if (row < job.n) job.w[row * kk + col] else 0;
++        }
++    }.one;
++    var i = start;
++    while (i < end and i & 15 != 0) : (i += 1) single(j, i);
++    var cur_tg: usize = std.math.maxInt(usize);
++    var row_tg: usize = 0;
++    var col_tg: usize = 0;
++    const shuf: @Vector(16, i32) = .{ 0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15 };
++    const zero: @Vector(16, u16) = @splat(0);
++    // Four consecutive lanes of one row read 16 contiguous source halves; the target is their 16-wide
++    // permutation (lane l keeps cols 2l, 2l+1 then 8+2l, 8+2l+1), one vector load/shuffle/store per row chunk.
++    while (i + 16 <= end) {
++        const tg = i >> 12;
++        if (tg != cur_tg) {
++            cur_tg = tg;
++            row_tg = (tg / (k / group)) * 64;
++            col_tg = (tg % (k / group)) * group;
++        }
++        const kt = (i >> 7) & 3;
++        const jj = (i >> 9) & 7;
++        const row = row_tg + jj * 8 + ((i >> 4) & 7);
++        const col = col_tg + kt * 16;
++        const dst: *align(2) [16]u16 = @ptrCast(j.out[i..][0..16].ptr);
++        if (row < j.n) {
++            const src: *align(2) const [16]u16 = @ptrCast(j.w[row * k + col ..][0..16].ptr);
++            const v: @Vector(16, u16) = src.*;
++            dst.* = @shuffle(u16, v, undefined, shuf);
++        } else {
++            dst.* = zero;
++        }
++        i += 16;
++    }
++    while (i < end) : (i += 1) single(j, i);
++}
++
+ /// bf16 [n, k] in the BF16 mode's order [npad/64][k/64][8][4][32][4]: n8 tile, k16 step, lane, b0 then b1 halves.
++/// Ranges of a whole tile go to threads: the load path repacks whole GB this way and one core idles at ~300 MB/s.
+ pub fn packBf16(out: []u16, w: []const u16, n: usize, k: usize) void {
+     const npad = (n + 127) / 128 * 128;
+     std.debug.assert(out.len == npad * k and w.len == n * k and k % group == 0);
+-    for (out, 0..) |*o, i| {
+-        const e = i % 4;
+-        const lane = (i / 4) % 32;
+-        const kt = (i / 128) % 4;
+-        const jj = (i / 512) % 8;
+-        const tg = i / 4096;
+-        const row = (tg / (k / group)) * 64 + jj * 8 + lane / 4;
+-        const col = (tg % (k / group)) * group + kt * 16 + 2 * (lane % 4) + (e & 1) + 8 * (e >> 1);
+-        o.* = if (row < n) w[row * k + col] else 0;
+-    }
++    var job = Bf16Job{ .out = out, .w = w, .n = n, .k = k };
++    parallelRange(Bf16Job, packBf16Range, &job, out.len, 8 * 4096, 16);
+ }
+ 
+ test "bf16 packing puts each lane's b0 and b1 pairs where the m16n8k16 B fragment reads them" {
+diff --git a/zig/src/families/flashnext/cuda_head2.zig b/zig/src/families/flashnext/cuda_head2.zig
+index dd34062..9a9ed14 100644
+--- a/zig/src/families/flashnext/cuda_head2.zig
++++ b/zig/src/families/flashnext/cuda_head2.zig
+@@ -103,17 +103,18 @@ pub const Head2 = struct {
+                 for (w.r0..w.r1) |i| w.failed = w.failed or !rowBound(w.bytes, w.words, w.scales, w.biases, w.c, i);
+             }
+         };
+-        const threads = 16;
+-        var works: [threads]Work = undefined;
+-        var handles: [threads]?std.Thread = @splat(null);
+-        for (&works, &handles, 0..) |*w, *h, t| {
+-            w.* = .{ .bytes = bytes, .words = words, .scales = scales, .biases = biases, .c = c, .r0 = vocab * t / threads, .r1 = vocab * (t + 1) / threads };
+-            h.* = std.Thread.spawn(.{}, Work.run, .{w}) catch blk: {
+-                w.run();
++        const worker_cap = 20;
++        const threads = @min(@min(std.Thread.getCpuCount() catch worker_cap, worker_cap), @max(1, vocab / 1024));
++        var works: [worker_cap]Work = undefined;
++        var handles: [worker_cap]?std.Thread = @splat(null);
++        for (0..threads) |t| {
++            works[t] = .{ .bytes = bytes, .words = words, .scales = scales, .biases = biases, .c = c, .r0 = vocab * t / threads, .r1 = vocab * (t + 1) / threads };
++            handles[t] = std.Thread.spawn(.{}, Work.run, .{&works[t]}) catch blk: {
++                works[t].run();
+                 break :blk null;
+             };
+         }
+-        for (handles) |h| if (h) |th| th.join();
++        for (handles[0..threads]) |h| if (h) |th| th.join();
+         for (works) |w| if (w.failed) return error.UnexpectedTensor;
+         const h2 = try gpa.create(Head2);
+         errdefer gpa.destroy(h2);
+diff --git a/zig/src/families/flashnext/cuda_lanes_bytes.zig b/zig/src/families/flashnext/cuda_lanes_bytes.zig
+index ba1a163..87a8830 100644
+--- a/zig/src/families/flashnext/cuda_lanes_bytes.zig
++++ b/zig/src/families/flashnext/cuda_lanes_bytes.zig
+@@ -14,9 +14,10 @@ pub fn placementWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8,
+     if ((world != 1 and world != 2) or rank >= world) return error.BadRank;
+     const mode = try config.mode(gpa, io, dir);
+     if (mode == .modelopt) {
+-        const main = try @import("cuda_rank_memory.zig").estimate(gpa, io, dir, world, rank);
++        const est = try @import("cuda_rank_memory.zig").estimate(gpa, io, dir, world, rank);
+         // Dense draft projections and vocabulary rows exceed the affine head's estimate.
+-        return main + if (drafts and rank == 0) mtp.headBytes(try headFp8(gpa, io, dir)) + (1 << 30) else @as(u64, 0);
++        // The estimate's shard scans already read the draft head's first expert gate dtype.
++        return est.bytes + if (drafts and rank == 0) mtp.headBytes(est.head_fp8) + (1 << 30) else @as(u64, 0);
+     }
+     if (world != 1) return error.UnsupportedQuantization;
+     const main = try weights.deviceBytes(gpa, io, dir);
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index f456722..994be6c 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -86,7 +86,8 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     _ = try own.engine.reserve(@max(@min(o.context, own.engine.chunk), if (o.slide) @as(usize, @import("cuda_train.zig").pack_rows) else 0));
+     // the MTP head unless --no-drafts (TF_FLASHNEXT_DRAFTS and _CONFIDENCE: the chain's rule, 6 and 0.60)
+     if (o.drafts and (o.tp == 1 or o.rank == 0)) {
+-        own.head = try mtp.Head.init(gpa, io, driver, &own.stream, dir);
++        own.head = try mtp.Head.init(gpa, io, driver, &own.stream, dir, own.engine.headRaw());
++        own.engine.dropHeadRaw();
+         own.depth = @max(1, @min(mtp.max_chain, F.envUsize("TF_FLASHNEXT_DRAFTS", mtp.default_depth)));
+         own.depth_greedy = @max(1, @min(mtp.max_chain, F.envUsize("TF_FLASHNEXT_DRAFTS_GREEDY", mtp.default_depth_greedy)));
+         if (std.c.getenv("TF_FLASHNEXT_CONFIDENCE")) |v| own.confidence = std.fmt.parseFloat(f64, std.mem.span(v)) catch mtp.default_confidence;
+diff --git a/zig/src/families/flashnext/cuda_modelopt_threads.zig b/zig/src/families/flashnext/cuda_modelopt_threads.zig
+index d58de3c..9f3c5f7 100644
+--- a/zig/src/families/flashnext/cuda_modelopt_threads.zig
++++ b/zig/src/families/flashnext/cuda_modelopt_threads.zig
+@@ -27,8 +27,25 @@ pub fn configured() !usize {
+ /// A projection's borrowed planes: FP4 codes, plain E4M3 scales or the CSF planes, the global and its bytes.
+ pub const View = struct { codes: []const u8, scales: []const u8 = &.{}, fixed: []const u8 = &.{}, exceptions: []const u8 = &.{}, global: f32, global_bytes: []const u8 = &.{} };
+ 
+-/// Readers a direct load gathers each chunk's planes with (the NVMe's O_DIRECT rate holds from 4 streams).
+-const direct_readers = 4;
++/// Readers a direct load gathers each chunk's planes with (the planes are mostly small O_DIRECT reads, so
++/// the queue depth they go out on, not the disk, sets the rate). Windows' synchronous OVERLAPPED ReadFile
++/// needs more of them than Linux' pread to reach the same queue depth on the same NVMe.
++const direct_readers = if (@import("builtin").os.tag == .windows) 8 else 4;
++
++/// Two chunk arenas for the whole process: they stay allocated across layers, so their pages fault once instead of ~340 MiB per layer.
++/// Layers load one at a time, so the lock only ever serializes the odd concurrent caller.
++var pair_cache: ?core.direct_gather.Pair = null;
++var pair_mu: std.atomic.Mutex = .unlocked;
++
++fn acquirePair() *core.direct_gather.Pair {
++    while (!pair_mu.tryLock()) std.atomic.spinLoopHint();
++    if (pair_cache == null) pair_cache = core.direct_gather.Pair.init(std.heap.page_allocator, direct_readers);
++    return &pair_cache.?;
++}
++
++fn releasePair() void {
++    pair_mu.unlock();
++}
+ 
+ /// A store's hook at chunk k's gather start (`gather`) or pack end (a test's; the weight store has none).
+ fn mark(store: anytype, gather: bool, k: usize) void {
+@@ -122,6 +139,171 @@ fn scalesOf(v: View, n: usize, k: usize, buf: []u8) ![]const u8 {
+     return buf[0 .. n * (k / 16)];
+ }
+ 
++/// One projection's device staging geometry: gate and up are parts 0 and 1 of one word block, down alone.
++const Geo = struct { n: usize, k: usize, cols: usize, parts: usize, code_bytes: usize, fixed_bytes: usize, scale_bytes: usize };
++
++fn geoOf(width: usize, dims: usize, j: usize) Geo {
++    const n = if (j < 2) width else dims;
++    const k = if (j < 2) dims else width;
++    const cols = k / 16;
++    return .{
++        .n = n,
++        .k = k,
++        .cols = cols,
++        .parts = if (j < 2) 2 else 1,
++        .code_bytes = n * k / 2,
++        .fixed_bytes = (n / 16) * (16 + 8 * cols),
++        .scale_bytes = n * cols,
++    };
++}
++
++/// A chunk's raw planes and their scales, contiguous per projection on the device (cuda_modelopt_experts.zig's staging, chunk-wide).
++const Staging = struct {
++    codes: [3]cuda.DeviceBuffer,
++    fixed: [3]cuda.DeviceBuffer,
++    exc: [3]cuda.DeviceBuffer,
++    scales: [3]cuda.DeviceBuffer,
++    tables: cuda.DeviceBuffer, // per projection: [m]i32 starts then [m]i32 counts
++
++    fn init(dr: *const cuda.Driver, geos: [3]Geo, m: usize, exc_cap: [3]usize) !Staging {
++        var bufs: [13]?cuda.DeviceBuffer = @splat(null);
++        errdefer for (&bufs) |*b| if (b.*) |*x| x.free();
++        var at: usize = 0;
++        inline for (0..3) |j| {
++            const g = geos[j];
++            bufs[at] = try cuda.DeviceBuffer.alloc(dr, m * g.code_bytes);
++            at += 1;
++            bufs[at] = try cuda.DeviceBuffer.alloc(dr, @max(1, m * g.fixed_bytes));
++            at += 1;
++            bufs[at] = try cuda.DeviceBuffer.alloc(dr, @max(1, exc_cap[j]));
++            at += 1;
++            bufs[at] = try cuda.DeviceBuffer.alloc(dr, m * g.scale_bytes);
++            at += 1;
++        }
++        bufs[12] = try cuda.DeviceBuffer.alloc(dr, 6 * m * 4);
++        var s: Staging = undefined;
++        at = 0;
++        inline for (0..3) |j| {
++            s.codes[j] = bufs[at].?;
++            at += 1;
++            s.fixed[j] = bufs[at].?;
++            at += 1;
++            s.exc[j] = bufs[at].?;
++            at += 1;
++            s.scales[j] = bufs[at].?;
++            at += 1;
++        }
++        s.tables = bufs[12].?;
++        return s;
++    }
++
++    fn free(s: *Staging) void {
++        s.tables.free();
++        inline for (0..3) |j| {
++            s.codes[j].free();
++            s.fixed[j].free();
++            s.exc[j].free();
++            s.scales[j].free();
++        }
++    }
++};
++
++/// Collected plane copies submitted at once: experts interleave projections in the shards, so their arena slots never sit back to back,
++/// and cuMemcpyBatchAsync (driver 12.8+) is what collapses the chunk's thousands of launches into one — an older driver copies one by one.
++fn copyUpBatch(dr: *const cuda.Driver, gs: cuda.Stream, dsts: []const u64, srcs: []const ?*const anyopaque, sizes: []const usize, k: usize) !void {
++    if (k == 0) return;
++    if (dr.batch_copy) |bc| {
++        // every copy in the batch must carry attributes: ANY access order, the pinned planes hold until the chunk's sync and no stream work touches them
++        const Attr = extern struct { src_access_order: c_uint, src_loc_hint: extern struct { type: c_uint, id: c_int }, dst_loc_hint: extern struct { type: c_uint, id: c_int }, flags: c_uint };
++        const attr = Attr{ .src_access_order = 3, .src_loc_hint = .{ .type = 0, .id = 0 }, .dst_loc_hint = .{ .type = 0, .id = 0 }, .flags = 0 };
++        const idxs = [_]usize{0};
++        try dr.check(bc(@constCast(dsts.ptr), @constCast(srcs.ptr), @constCast(sizes.ptr), k, &attr, &idxs, 1, gs.handle), "cuMemcpyBatchAsync planes");
++        return;
++    }
++    for (0..k) |i| try dr.check(dr.api.cuMemcpyHtoDAsync_v2(dsts[i], srcs[i], sizes[i], gs.handle), "cuMemcpyHtoDAsync device pack");
++}
++
++/// Chunk [lo, lo+m) copied as it is into `st`, its CSF scales decoded there and its words packed into the rank's `up` and `down`.
++fn packChunkDevice(dr: *const cuda.Driver, a: std.mem.Allocator, packer: *const cuda.modelopt.Packer, gs: cuda.Stream, views: []const View, geos: [3]Geo, st: *Staging, lo: usize, m: usize, up: cuda.DeviceBuffer, down: cuda.DeviceBuffer, up_bytes: usize, down_bytes: usize) !void {
++    const htab = try a.alloc(i32, 6 * m);
++    defer a.free(htab);
++    // the chunk's planes go up as two batch submissions: codes/fixed/exceptions first, plain scales after the decode kernels
++    // (which write every expert's scale rows, so a mixed projection must not lose the plain ones)
++    const dsts = try a.alloc(u64, 3 * m * 3);
++    defer a.free(dsts);
++    const srcs = try a.alloc(?*const anyopaque, 3 * m * 3);
++    defer a.free(srcs);
++    const sizes = try a.alloc(usize, 3 * m * 3);
++    defer a.free(sizes);
++    var any_csf: [3]bool = .{ false, false, false };
++    var exc_at: [3]usize = .{ 0, 0, 0 };
++    var max_cnt: [3]usize = .{ 0, 0, 0 };
++    var k: usize = 0;
++    inline for (0..3) |j| {
++        const g = geos[j];
++        const starts = htab[6 * j ..][0..m];
++        const counts = htab[6 * j + m ..][0..m];
++        for (0..m) |i| {
++            const v = views[3 * (lo + i) + j];
++            if (v.codes.len != g.code_bytes) return error.UnexpectedTensor;
++            dsts[k] = try st.codes[j].at(i * g.code_bytes);
++            srcs[k] = v.codes.ptr;
++            sizes[k] = g.code_bytes;
++            k += 1;
++            if (v.fixed.len > 0) {
++                any_csf[j] = true;
++                if (v.fixed.len != g.fixed_bytes) return error.UnexpectedTensor;
++                starts[i] = @intCast(exc_at[j] / 4);
++                counts[i] = @intCast(v.exceptions.len / 4);
++                max_cnt[j] = @max(max_cnt[j], @as(usize, @intCast(counts[i])));
++                dsts[k] = try st.fixed[j].at(i * g.fixed_bytes);
++                srcs[k] = v.fixed.ptr;
++                sizes[k] = g.fixed_bytes;
++                k += 1;
++                if (v.exceptions.len > 0) {
++                    dsts[k] = try st.exc[j].at(exc_at[j]);
++                    srcs[k] = v.exceptions.ptr;
++                    sizes[k] = v.exceptions.len;
++                    k += 1;
++                }
++                exc_at[j] += v.exceptions.len;
++            } else {
++                starts[i] = 0;
++                counts[i] = 0;
++                if (v.scales.len != g.scale_bytes) return error.UnexpectedTensor;
++            }
++        }
++        try st.tables.uploadAsync(j * 2 * m * 4, std.mem.sliceAsBytes(htab[6 * j ..][0 .. 2 * m]), gs.handle);
++    }
++    try copyUpBatch(dr, gs, dsts, srcs, sizes, k);
++    k = 0;
++    for (0..3) |j| {
++        if (!any_csf[j]) continue;
++        const g = geos[j];
++        try packer.csfFixed(gs, st.fixed[j].ptr, st.scales[j].ptr, g.n, g.cols, m);
++        const tab: u64 = @intCast(j * 2 * m * 4);
++        try packer.csfExceptions(gs, st.exc[j].ptr, st.tables.ptr + tab, st.tables.ptr + tab + @as(u64, m * 4), st.scales[j].ptr, g.n, g.cols, m, max_cnt[j]);
++    }
++    inline for (0..3) |j| {
++        const g = geos[j];
++        for (0..m) |i| {
++            const v = views[3 * (lo + i) + j];
++            if (v.fixed.len != 0) continue;
++            dsts[k] = try st.scales[j].at(i * g.scale_bytes);
++            srcs[k] = v.scales.ptr;
++            sizes[k] = g.scale_bytes;
++            k += 1;
++        }
++    }
++    try copyUpBatch(dr, gs, dsts, srcs, sizes, k);
++    inline for (0..3) |j| {
++        const g = geos[j];
++        const out = if (j < 2) try up.at(lo * up_bytes) else try down.at(lo * down_bytes);
++        try packer.fp4Experts(gs, st.codes[j].ptr, st.scales[j].ptr, out, m, g.n, g.k, 0, g.k, g.parts, if (j < 2) j else 0);
++    }
++    try gs.synchronize(); // the chunk's bytes are read no more: its arena may refill and the staging be reused
++}
++
+ /// Experts [lo, hi) of `views` (gate, up, down each) packed as loadShape's loop packs them, into `up` and `down`.
+ const Work = struct {
+     views: []const View,
+@@ -191,6 +373,10 @@ pub fn loadChunked(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype,
+     return loadMode(a, d, store, prefix, dims, width, count, n, stage_cap, false);
+ }
+ 
++fn releaseStore(store: anytype) void {
++    if (comptime @hasDecl(@TypeOf(store.*), "releaseMoved")) store.releaseMoved() else store.release();
++}
++
+ /// loadChunked with its planes read through the mapping (`direct` false) or gathered past the page cache.
+ pub fn loadMode(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, dims: usize, width: usize, count: usize, n: usize, stage_cap: usize, comptime direct: bool) !experts.Owned {
+     const up_bytes = try experts.packedBytes(width, dims, 2);
+@@ -199,9 +385,11 @@ pub fn loadMode(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, pre
+     const down_total = std.math.mul(usize, count, down_bytes) catch return error.UnexpectedTensor;
+     if (count == 0 or up_bytes == 0 or down_bytes == 0) return error.UnexpectedTensor;
+     const view_count = std.math.mul(usize, 3, count) catch return error.UnexpectedTensor;
++    const chunk = @max(1, @min(count, stage_cap / (up_bytes + down_bytes)));
+     const views = try a.alloc(View, view_count);
+     defer a.free(views);
+-    defer store.release();
++    var store_done = false;
++    defer if (!store_done) releaseStore(store);
+     var buf: [512]u8 = undefined;
+     for (0..count) |i| {
+         views[3 * i] = try viewOf(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.gate_proj", .{ prefix, i }), width, dims, direct);
+@@ -209,8 +397,8 @@ pub fn loadMode(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, pre
+         views[3 * i + 2] = try viewOf(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.down_proj", .{ prefix, i }), dims, width, direct);
+     }
+     // two arenas: chunk k packs from one while chunk k + 1 is gathered into the other
+-    var pair = core.direct_gather.Pair.init(a, direct_readers);
+-    defer pair.deinit();
++    const pair = acquirePair();
++    defer releasePair();
+     var held: [core.direct_gather.max_sources]core.direct_gather.Source = undefined;
+     // a layer whose shards don't fit one gather reads through the mapping, as a file system without O_DIRECT does
+     const sources: ?[]core.direct_gather.Source = if (direct) store.sources(&held) catch |err| switch (err) {
+@@ -224,18 +412,45 @@ pub fn loadMode(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, pre
+         if (sources) |src| try pair.read(src, ptrs[0..view_count]);
+         for (views) |*v| try globalOf(v);
+     }
++    // the first chunk reads on the pair's thread while the device buffers and staging are allocated below
++    if (sources) |src| {
++        mark(store, true, 0);
++        try pair.start(src, planes(views[0 .. 3 * @min(chunk, count)], ptrs), null);
++    }
+     var up = try cuda.DeviceBuffer.alloc(d, up_total);
+     errdefer up.free();
+     var down = try cuda.DeviceBuffer.alloc(d, down_total);
+     errdefer down.free();
+-    // the store's pinned staging, kept across a load's layers and freed by its dropStaging or deinit on any path
+-    const chunk = @max(1, @min(count, stage_cap / (up_bytes + down_bytes)));
+-    const stage = try store.pinned(d, chunk * (up_bytes + down_bytes));
+-    if (sources) |src| {
+-        mark(store, true, 0);
+-        try pair.read(src, planes(views[0 .. 3 * @min(chunk, count)], ptrs));
++    // the store's pinned staging (the threads' pack's), kept across a load's layers and freed by its dropStaging or deinit on any path
++    // gathered chunks repack on the GPU (copy engine in, SMs packing; no GDS, every host leg is plain pinned DMA)
++    const geos = [3]Geo{ geoOf(width, dims, 0), geoOf(width, dims, 1), geoOf(width, dims, 2) };
++    const device_pack = direct and sources != null;
++    var packer: ?*cuda.modelopt.Packer = null;
++    var stream_obj: cuda.Stream = undefined;
++    var gstream: ?*cuda.Stream = null;
++    defer if (gstream) |s| s.deinit();
++    var staging: ?Staging = null;
++    defer if (staging) |*s| s.free();
++    if (device_pack) {
++        var exc_cap: [3]usize = .{ 0, 0, 0 };
++        for (0..3) |j| {
++            for (0..count) |i| {
++                exc_cap[j] = @max(exc_cap[j], views[3 * i + j].exceptions.len);
++            }
++        }
++        for (&exc_cap) |*c| c.* *= chunk;
++        packer = try cuda.modelopt.cachedPacker(d);
++        stream_obj = try cuda.Stream.init(d, true);
++        gstream = &stream_obj;
++        staging = try Staging.init(d, geos, chunk, exc_cap);
+     }
++    const stage: []align(16) u8 = if (staging == null) try store.pinned(d, chunk * (up_bytes + down_bytes)) else undefined;
++    if (sources != null) try pair.wait();
++
+     var marker: Marker(@TypeOf(store)) = .{ .store = store };
++    // every gather in flight is joined before this frame goes: its thread reads the marker and the ptrs above
++    errdefer pair.wait() catch {};
++    const nchunks = (count + chunk - 1) / chunk;
+     var lo: usize = 0;
+     var k: usize = 0;
+     while (lo < count) : ({
+@@ -243,23 +458,27 @@ pub fn loadMode(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, pre
+         k += 1;
+     }) {
+         const m = @min(chunk, count - lo);
+-        // the next chunk's gather runs while this one packs; the main thread allocates nothing from `a` meanwhile
+-        defer pair.wait() catch {};
+-        if (sources != null and lo + chunk < count) {
++        // the next chunk gathers into the other arena while this one packs and copies up
++        if (sources != null and k + 1 < nchunks) {
++            const next = (k + 1) * chunk;
++            const nm = @min(chunk, count - next);
+             marker.k = k + 1;
+             const hook: core.direct_gather.Hook = .{ .ctx = &marker, .run = @TypeOf(marker).run };
+-            const ahead = planes(views[3 * (lo + chunk) ..][0 .. 3 * @min(chunk, count - lo - chunk)], ptrs);
+-            try pair.start(sources.?, ahead, hook);
++            try pair.start(sources.?, planes(views[3 * next ..][0 .. 3 * nm], ptrs), hook);
++        }
++        if (staging) |*st| {
++            try packChunkDevice(d, a, packer.?, gstream.?.*, views, geos, st, lo, m, up, down, up_bytes, down_bytes);
++        } else {
++            const up_words = std.mem.bytesAsSlice(u32, stage[0 .. m * up_bytes]);
++            const down_words: []u32 = @alignCast(std.mem.bytesAsSlice(u32, stage[m * up_bytes ..][0 .. m * down_bytes]));
++            try pack(views[3 * lo ..][0 .. 3 * m], up_words, down_words, width, dims, n);
++            // synchronous from pinned memory, as cuda_pocket.zig's staged: done before return, so the next chunk may refill
++            try d.check(d.api.cuMemcpyHtoD_v2(try up.at(lo * up_bytes), stage.ptr, m * up_bytes), "cuMemcpyHtoD pinned experts");
++            try d.check(d.api.cuMemcpyHtoD_v2(try down.at(lo * down_bytes), stage.ptr + m * up_bytes, m * down_bytes), "cuMemcpyHtoD pinned experts");
+         }
+-        const up_words = std.mem.bytesAsSlice(u32, stage[0 .. m * up_bytes]);
+-        const down_words: []u32 = @alignCast(std.mem.bytesAsSlice(u32, stage[m * up_bytes ..][0 .. m * down_bytes]));
+-        try pack(views[3 * lo ..][0 .. 3 * m], up_words, down_words, width, dims, n);
+         mark(store, false, k);
+-        // synchronous from pinned memory, as cuda_pocket.zig's staged: done before return, so the next chunk may refill
+-        try d.check(d.api.cuMemcpyHtoD_v2(try up.at(lo * up_bytes), stage.ptr, m * up_bytes), "cuMemcpyHtoD pinned experts");
+-        try d.check(d.api.cuMemcpyHtoD_v2(try down.at(lo * down_bytes), stage.ptr + m * up_bytes, m * down_bytes), "cuMemcpyHtoD pinned experts");
+-        try pair.wait();
+-        // the next chunk's gather reuses these views' memory: only their globals are read after this
++        if (sources != null) try pair.wait();
++        // the gather of chunk k + 2 refills these views' arena: only their globals are read after this
+         for (views[3 * lo ..][0 .. 3 * m]) |*v| v.* = .{ .codes = &.{}, .global = v.global };
+     }
+     const up_globals = try a.alloc(f32, 2 * count);
+@@ -274,6 +493,8 @@ pub fn loadMode(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, pre
+     var us = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(up_globals));
+     errdefer us.free();
+     const ds = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(down_globals));
++    releaseStore(store);
++    store_done = true;
+     return .{ .up = up, .down = down, .up_scale = us, .down_scale = ds, .width = width, .dims = dims, .count = count };
+ }
+ 
+diff --git a/zig/src/families/flashnext/cuda_mtp.zig b/zig/src/families/flashnext/cuda_mtp.zig
+index b63faf3..80c6a48 100644
+--- a/zig/src/families/flashnext/cuda_mtp.zig
++++ b/zig/src/families/flashnext/cuda_mtp.zig
+@@ -214,7 +214,7 @@ pub const Head = struct {
+     best_fn: cuda.Function,
+     topk_fn: cuda.Function, // fn_row_topk: a row's top_k candidates as drawRow ranks them (cuda_mtp_draw.zig)
+ 
+-    pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, dir: []const u8) !*Head {
++    pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, dir: []const u8, head_raw: ?[]const u8) !*Head {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+         const h = try gpa.create(Head);
+         errdefer gpa.destroy(h);
+@@ -255,7 +255,7 @@ pub const Head = struct {
+         errdefer h.artifact.deinit();
+         h.ids = h.artifact.ids();
+         h.service = try lanes.proposal_head.Service.legacy(gpa, &h.artifact);
+-        h.draft = try head_load.draft(gpa, driver, &store, &h.artifact, role);
++        h.draft = try head_load.draft(gpa, driver, &store, &h.artifact, role, head_raw);
+         errdefer h.draft.free();
+         h.module = try cuda.Module.load(driver, cuda.kernels.flashnext_mtp);
+         errdefer h.module.unload();
+diff --git a/zig/src/families/flashnext/cuda_mtp_load.zig b/zig/src/families/flashnext/cuda_mtp_load.zig
+index 37062a6..83707b6 100644
+--- a/zig/src/families/flashnext/cuda_mtp_load.zig
++++ b/zig/src/families/flashnext/cuda_mtp_load.zig
+@@ -12,17 +12,22 @@ pub fn mode() !Mode {
+     if (std.mem.eql(u8, value, "affine4")) return .affine4;
+     return error.BadDraftHead;
+ }
+-pub fn draft(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, artifact: *const core.proposal_vocab.Artifact, role: Mode) !wt.Q4 {
++pub fn draft(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, artifact: *const core.proposal_vocab.Artifact, role: Mode, kept: ?[]const u8) !wt.Q4 {
+     const ids = artifact.ids();
+     const affine = role == .affine4;
+     const tensor = try store.tensor("language_model.lm_head.weight");
+     if (tensor.dtype == .bf16) {
+         if (!tensor.is(.bf16, &.{ wt.vocab, wt.dims })) return error.UnexpectedTensor;
+-        var selected = try (core.proposal_rows.Source{ .identity = artifact.identity(), .storage = .bf16, .recipe = .qlinear_decode, .codes = .{ .bytes = tensor.bytes, .stride = wt.dims * 2 } }).extract(a, artifact, 1, std.math.maxInt(usize));
++        // the load's O_DIRECT read of lm_head stays resident for this head: no second disk pass over its rows
++        const bytes = if (kept) |b| if (b.len == tensor.bytes.len) b else tensor.bytes else tensor.bytes;
++        const source: core.proposal_rows.Source = .{ .identity = artifact.identity(), .storage = .bf16, .recipe = .qlinear_decode, .codes = .{ .bytes = bytes, .stride = wt.dims * 2 } };
++        if (affine) {
++            const view = try source.view(artifact, 1);
++            return quantized(a, d, view, ids);
++        }
++        var selected = try source.extract(a, artifact, 1, std.math.maxInt(usize));
+         defer selected.deinit();
+-        const rows = selected.codes;
+-        if (affine) return quantized(a, d, rows, ids.len);
+-        return projection.dense(a, d, .{ .dtype = .bf16, .rank = 2, .shape = .{ ids.len, wt.dims, 1, 1, 1 }, .bytes = rows });
++        return projection.dense(a, d, .{ .dtype = .bf16, .rank = 2, .shape = .{ ids.len, wt.dims, 1, 1, 1 }, .bytes = selected.codes }, null);
+     }
+     var buf: [120]u8 = undefined;
+     const head = try wt.join3(a, store, &buf, "language_model.lm_head", "");
+@@ -37,13 +42,63 @@ pub fn draft(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, artifact:
+     return wt.uploadQ4(a, d, selected.codes, selected.scales, selected.biases, ids.len, wt.dims / 8);
+ }
+ 
+-fn quantized(a: std.mem.Allocator, d: *cuda.Driver, rows: []const u8, n: usize) !wt.Q4 {
++const AffineJob = struct {
++    codes: []const u8,
++    stride: usize,
++    ids: []const u32,
++    words: []u8,
++    scales: []u8,
++    biases: []u8,
++    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
++    err: ?anyerror = null,
++
++    fn run(job: *AffineJob, start: usize, end: usize) void {
++        const affine = @import("cuda_draft_affine.zig");
++        const in_row = wt.dims * 2;
++        const w_row = wt.dims / 2;
++        const s_row = wt.dims / 16;
++        for (start..end) |i| {
++            if (job.stop.load(.monotonic)) return;
++            const row = job.codes[job.ids[i] * job.stride ..][0..in_row];
++            affine.row(row, job.words[i * w_row ..][0..w_row], job.scales[i * s_row ..][0..s_row], job.biases[i * s_row ..][0..s_row]) catch |err| {
++                job.err = err;
++                job.stop.store(true, .monotonic);
++                return;
++            };
++        }
++    }
++};
++
++fn quantized(a: std.mem.Allocator, d: *cuda.Driver, view: anytype, ids: []const u32) !wt.Q4 {
++    const n = ids.len;
+     const words = try a.alloc(u8, n * wt.dims / 2);
+     defer a.free(words);
+     const scales = try a.alloc(u8, n * wt.dims / 16);
+     defer a.free(scales);
+     const biases = try a.alloc(u8, scales.len);
+     defer a.free(biases);
+-    for (0..n) |i| try @import("cuda_draft_affine.zig").row(rows[i * wt.dims * 2 ..][0 .. wt.dims * 2], words[i * wt.dims / 2 ..][0 .. wt.dims / 2], scales[i * wt.dims / 16 ..][0 .. wt.dims / 16], biases[i * wt.dims / 16 ..][0 .. wt.dims / 16]);
++    var job: AffineJob = .{ .codes = view.codes.bytes, .stride = view.codes.stride, .ids = ids, .words = words, .scales = scales, .biases = biases };
++    const cpus = std.Thread.getCpuCount() catch 1;
++    const threads = @min(@min(cpus, 20), @max(1, n / 64));
++    if (threads <= 1) {
++        job.run(0, n);
++    } else {
++        const per = (n + threads - 1) / threads;
++        var spawned: [20]?std.Thread = @splat(null);
++        var count: usize = 0;
++        for (0..threads) |t| {
++            const lo = t * per;
++            if (lo >= n) break;
++            const hi = @min(n, lo + per);
++            if (std.Thread.spawn(.{}, AffineJob.run, .{ &job, lo, hi })) |thread| {
++                spawned[count] = thread;
++                count += 1;
++            } else |_| job.run(lo, hi);
++        }
++        for (spawned[0..count]) |maybe| {
++            if (maybe) |thread| thread.join();
++        }
++    }
++    if (job.err) |err| return err;
+     return wt.uploadQ4(a, d, words, scales, biases, n, wt.dims / 8);
+ }
+diff --git a/zig/src/families/flashnext/cuda_ple.zig b/zig/src/families/flashnext/cuda_ple.zig
+index d52bf00..7ba0086 100644
+--- a/zig/src/families/flashnext/cuda_ple.zig
++++ b/zig/src/families/flashnext/cuda_ple.zig
+@@ -1,6 +1,7 @@
+ //! Layer 2's n-gram table: the hash of each token's row ids, and the mapped table a pass gathers its rows from.
+ 
+ const std = @import("std");
++const builtin = @import("builtin");
+ const cuda = @import("cuda");
+ const core = @import("core");
+ const embed = @import("cuda_embed.zig");
+@@ -8,6 +9,7 @@ const hc = @import("cuda_hc.zig");
+ const ple_pool = @import("cuda_ple_pool.zig");
+ const ple_reader = @import("cuda_ple_reader.zig");
+ const ple_fp8 = @import("cuda_ple_fp8.zig");
++const platform = @import("sys");
+ 
+ const golden: u64 = 0x9E3779B97F4A7C15;
+ const mix1: u64 = 0xBF58476D1CE4E5B9;
+@@ -442,7 +444,7 @@ pub const Ngram = struct {
+     /// With TF_FLASHNEXT_TABLE_WARM=1, the table read ahead into the page cache after load, so a cold prompt reads RAM.
+     pub fn warm(g: *Ngram) void {
+         const on = @import("cuda_ple_ahead.zig").enabled(if (std.c.getenv("TF_FLASHNEXT_TABLE_WARM")) |v| std.mem.span(v) else null);
+-        if (@import("builtin").os.tag != .linux or !on) return;
++        if ((builtin.os.tag != .linux and builtin.os.tag != .windows) or !on) return;
+         g.warmer = std.Thread.spawn(.{}, warmMain, .{g.*}) catch null;
+     }
+ 
+@@ -462,9 +464,14 @@ pub const Ngram = struct {
+         std.debug.print("n-gram table: {d:.1} GiB read ahead into the page cache\n", .{@as(f64, @floatFromInt(bytes)) / (1 << 30)});
+     }
+ 
+-    /// MADV_WILLNEED over the pages of `bytes`, a 128 KiB readahead window a call (the most the kernel reads a call).
++    /// Readahead over `bytes`, a 128 KiB window a call: MADV_WILLNEED on Linux, PrefetchVirtualMemory on Windows.
+     fn advise(bytes: []const u8) usize {
+         if (bytes.len == 0) return 0;
++        if (builtin.os.tag == .windows) {
++            platform.memory.prefetch(bytes);
++            return bytes.len;
++        }
++        if (builtin.os.tag != .linux) return 0;
+         const page = std.heap.pageSize();
+         const step = 128 << 10;
+         const lo = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr), page);
+diff --git a/zig/src/families/flashnext/cuda_projection.zig b/zig/src/families/flashnext/cuda_projection.zig
+index c0b96ad..e1e3c65 100644
+--- a/zig/src/families/flashnext/cuda_projection.zig
++++ b/zig/src/families/flashnext/cuda_projection.zig
+@@ -24,17 +24,40 @@ pub const Projection = struct {
+ };
+ 
+ /// Repack the checkpoint's BF16 bits without rounding or widening the resident weight.
+-pub fn dense(gpa: std.mem.Allocator, driver: *const cuda.Driver, t: core.safetensors.Tensor) !Projection {
++pub fn dense(gpa: std.mem.Allocator, driver: *const cuda.Driver, t: core.safetensors.Tensor, scratch: ?[]align(16) u8) !Projection {
+     if (t.rank != 2 or t.dtype != .bf16 or t.dim(0) == 0 or t.dim(1) == 0 or t.dim(1) % 64 != 0)
+         return error.UnexpectedTensor;
+     const n = t.dim(0);
+     const k = t.dim(1);
+     const count = try std.math.mul(usize, n, k);
+     if (t.bytes.len != try std.math.mul(usize, count, 2)) return error.UnexpectedTensor;
+-    const input = try gpa.alloc(u16, count);
+-    defer gpa.free(input);
+-    for (input, 0..) |*v, i| v.* = std.mem.readInt(u16, t.bytes[i * 2 ..][0..2], .little);
+-    const tiled = try gpa.alloc(u16, cuda.nvfp4.padded(n) * k);
++    // The checkpoint stores little-endian halves and every target is little-endian: the bytes ARE the u16 view,
++    // so pack straight from the mapped tensor instead of a serial per-element copy plus a GB of fresh pages.
++    var staged: []u16 = &.{};
++    defer if (staged.len != 0) gpa.free(staged);
++    const input: []const u16 = if (@intFromPtr(t.bytes.ptr) & 1 == 0)
++        @alignCast(std.mem.bytesAsSlice(u16, t.bytes))
++    else blk: {
++        staged = try gpa.alloc(u16, count);
++        @memcpy(std.mem.sliceAsBytes(staged), t.bytes);
++        break :blk staged;
++    };
++    const npad_k = try std.math.mul(usize, cuda.nvfp4.padded(n), k);
++    if (scratch) |buf| {
++        const need = npad_k * 2;
++        if (buf.len >= need) {
++            const out: []align(16) u8 = buf[0..need];
++            const tiled: []u16 = @alignCast(std.mem.bytesAsSlice(u16, out));
++            cuda.qmmf.packBf16(tiled, input, n, k);
++            var p = Projection.empty(driver);
++            p.w = try cuda.DeviceBuffer.fromHostPinned(driver, out);
++            p.n = n;
++            p.k = k;
++            p.native = cuda.modelopt.bf16Weight(p.w.ptr, n, k);
++            return p;
++        }
++    }
++    const tiled = try gpa.alloc(u16, npad_k);
+     defer gpa.free(tiled);
+     cuda.qmmf.packBf16(tiled, input, n, k);
+     var p = Projection.empty(driver);
+@@ -45,8 +68,68 @@ pub fn dense(gpa: std.mem.Allocator, driver: *const cuda.Driver, t: core.safeten
+     return p;
+ }
+ 
++/// BF16 dense projection packed and uploaded in row bands through two reusable pinned buffers: uploads run on the
++/// default stream while the next band is packed, so no whole-image pageable or pinned allocation is needed.
++/// `stage` must hold two bands of `chunk_rows` rows (a multiple of 128); the device image keeps dense()'s layout.
++pub fn denseChunked(gpa: std.mem.Allocator, driver: *const cuda.Driver, t: core.safetensors.Tensor, stage: []align(16) u8, chunk_rows: usize) !Projection {
++    if (t.rank != 2 or t.dtype != .bf16 or t.dim(0) == 0 or t.dim(1) == 0 or t.dim(1) % 64 != 0)
++        return error.UnexpectedTensor;
++    const n = t.dim(0);
++    const k = t.dim(1);
++    const count = try std.math.mul(usize, n, k);
++    if (t.bytes.len != try std.math.mul(usize, count, 2)) return error.UnexpectedTensor;
++    if (chunk_rows == 0 or chunk_rows % 128 != 0) return error.UnexpectedTensor;
++    const chunk_count = try std.math.mul(usize, chunk_rows, k);
++    const chunk_bytes = try std.math.mul(usize, chunk_count, 2);
++    if (stage.len < chunk_bytes * 2) return error.UnexpectedTensor;
++    var staged: []u16 = &.{};
++    defer if (staged.len != 0) gpa.free(staged);
++    const input: []const u16 = if (@intFromPtr(t.bytes.ptr) & 1 == 0)
++        @alignCast(std.mem.bytesAsSlice(u16, t.bytes))
++    else blk: {
++        staged = try gpa.alloc(u16, count);
++        @memcpy(std.mem.sliceAsBytes(staged), t.bytes);
++        break :blk staged;
++    };
++    const npad = cuda.nvfp4.padded(n);
++    const total_bytes = try std.math.mul(usize, npad, k * 2);
++    var p = Projection.empty(driver);
++    p.w = try cuda.DeviceBuffer.alloc(driver, total_bytes);
++    errdefer p.w.free();
++    var evs: [2]cuda.abi.Event = .{ null, null };
++    try driver.check(driver.api.cuEventCreate(&evs[0], 0), "cuEventCreate");
++    errdefer _ = driver.api.cuEventDestroy_v2(evs[0]);
++    try driver.check(driver.api.cuEventCreate(&evs[1], 0), "cuEventCreate");
++    errdefer _ = driver.api.cuEventDestroy_v2(evs[1]);
++    const bufs = [2][]u16{
++        @alignCast(std.mem.bytesAsSlice(u16, stage[0..chunk_bytes])),
++        @alignCast(std.mem.bytesAsSlice(u16, stage[chunk_bytes .. chunk_bytes * 2])),
++    };
++    var row: usize = 0;
++    var idx: usize = 0;
++    while (row < n) : (idx += 1) {
++        const rows = @min(chunk_rows, n - row);
++        const np = cuda.nvfp4.padded(rows);
++        const b = idx & 1;
++        if (idx >= 2) try driver.check(driver.api.cuEventSynchronize(evs[b]), "cuEventSynchronize");
++        cuda.qmmf.packBf16(bufs[b][0 .. np * k], input[row * k ..][0 .. rows * k], rows, k);
++        const len = np * k * 2;
++        try driver.check(driver.api.cuMemcpyHtoDAsync_v2(p.w.ptr + row * k * 2, bufs[b].ptr, len, null), "cuMemcpyHtoDAsync");
++        try driver.check(driver.api.cuEventRecord(evs[b], null), "cuEventRecord");
++        row += rows;
++    }
++    if (idx > 0) try driver.check(driver.api.cuEventSynchronize(evs[(idx - 1) & 1]), "cuEventSynchronize");
++    _ = driver.api.cuEventDestroy_v2(evs[0]);
++    _ = driver.api.cuEventDestroy_v2(evs[1]);
++    p.n = n;
++    p.k = k;
++    p.native = cuda.modelopt.bf16Weight(p.w.ptr, n, k);
++    return p;
++}
++
+ /// E4M3 codes and UE8M0 group-32 scales are permuted only; calibration metadata is not applied as another scale.
+-pub fn mxfp8(gpa: std.mem.Allocator, driver: *const cuda.Driver, w: core.safetensors.Tensor, s: core.safetensors.Tensor) !Projection {
++/// `scratch`, when big enough, is pinned host memory reused across projections: pack straight into it and DMA once.
++pub fn mxfp8(gpa: std.mem.Allocator, driver: *const cuda.Driver, w: core.safetensors.Tensor, s: core.safetensors.Tensor, scratch: ?[]align(16) u8) !Projection {
+     if (w.rank != 2 or w.dtype != .f8_e4m3 or w.dim(0) == 0 or w.dim(1) == 0 or w.dim(1) % 64 != 0)
+         return error.UnexpectedTensor;
+     const n = w.dim(0);
+@@ -54,9 +137,27 @@ pub fn mxfp8(gpa: std.mem.Allocator, driver: *const cuda.Driver, w: core.safeten
+     const count = try std.math.mul(usize, n, k);
+     if (w.bytes.len != count or !s.is(.u8, &.{ n, k / 32 }) or s.bytes.len != count / 32)
+         return error.UnexpectedTensor;
+-    const codes = try gpa.alloc(u8, cuda.mxfp8.padded(n) * k);
++    const npad_k = cuda.mxfp8.padded(n) * k;
++    const nscales = npad_k / 32;
++    if (scratch) |buf| {
++        if (buf.len >= npad_k + nscales) {
++            const codes = buf[0..npad_k];
++            const scales = buf[npad_k .. npad_k + nscales];
++            cuda.mxfp8.packCodes(codes, w.bytes, n, k);
++            cuda.mxfp8.packScales(scales, s.bytes, n, k);
++            var p = Projection.empty(driver);
++            p.w = try cuda.DeviceBuffer.fromHostPinned(driver, codes);
++            errdefer p.w.free();
++            p.s = try cuda.DeviceBuffer.fromHostPinned(driver, scales);
++            p.n = n;
++            p.k = k;
++            p.native = cuda.mxfp8.weight(p.w.ptr, p.s.ptr, n, k);
++            return p;
++        }
++    }
++    const codes = try gpa.alloc(u8, npad_k);
+     defer gpa.free(codes);
+-    const scales = try gpa.alloc(u8, codes.len / 32);
++    const scales = try gpa.alloc(u8, npad_k / 32);
+     defer gpa.free(scales);
+     cuda.mxfp8.packCodes(codes, w.bytes, n, k);
+     cuda.mxfp8.packScales(scales, s.bytes, n, k);
+diff --git a/zig/src/families/flashnext/cuda_projection_load.zig b/zig/src/families/flashnext/cuda_projection_load.zig
+index 90336a2..548b583 100644
+--- a/zig/src/families/flashnext/cuda_projection_load.zig
++++ b/zig/src/families/flashnext/cuda_projection_load.zig
+@@ -6,6 +6,36 @@ const wt = @import("cuda_prompt_wt.zig");
+ const projection = @import("cuda_projection.zig");
+ const Cut = @import("cuda_modelopt_experts.zig").Cut;
+ 
++/// A plain byte copy split across threads: the stitched planes are hundreds of MB pulled from the
++/// mmap, and one core copying them (with its first-touch faults) is the pre-stage's largest serial cost.
++const CopyJob = struct { dst: []u8, src: []const u8 };
++
++fn copyRange(j: *CopyJob, start: usize, end: usize) void {
++    @memcpy(j.dst[start..end], j.src[start..end]);
++}
++
++fn parallelCopy(dst: []u8, src: []const u8) void {
++    std.debug.assert(dst.len == src.len);
++    var job = CopyJob{ .dst = dst, .src = src };
++    cuda.qmmf.parallelRange(CopyJob, copyRange, &job, dst.len, 4 << 20, 8);
++}
++
++fn parallelDupe(a: std.mem.Allocator, src: []const u8) ![]u8 {
++    const dst = try a.alloc(u8, src.len);
++    errdefer a.free(dst);
++    parallelCopy(dst, src);
++    return dst;
++}
++
++/// Read a tensor's bytes: a real wt.Store has readDirect (O_DIRECT, no mmap fault); a fake test
++/// store does not and keeps the parallel mmap copy. Any direct failure falls back per tensor.
++fn dupTensor(a: std.mem.Allocator, store: anytype, plain: []const u8) ![]u8 {
++    if (comptime @hasDecl(@TypeOf(store.*), "readDirect")) {
++        return store.readDirect(a, plain) catch parallelDupe(a, plain);
++    }
++    return parallelDupe(a, plain);
++}
++
+ pub const Micro = struct {
+     n: usize,
+     k: usize,
+@@ -29,16 +59,74 @@ pub fn readMicro(a: std.mem.Allocator, store: anytype, prefix: []const u8) !Micr
+     const k = w.dim(1);
+     const count = try std.math.mul(usize, n, k);
+     if (w.bytes.len != count) return error.UnexpectedTensor;
+-    const codes = try a.dupe(u8, w.bytes);
++    // Read while `self.file` is still the weight's shard; tensor() below switches it.
++    const codes = try dupTensor(a, store, w.bytes);
+     errdefer a.free(codes);
+     const s = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{prefix}));
+     if (!s.is(.u8, &.{ n, k / 32 }) or s.bytes.len != count / 32) return error.UnexpectedTensor;
+-    return .{ .n = n, .k = k, .codes = codes, .scales = try a.dupe(u8, s.bytes) };
++    const scales = try dupTensor(a, store, s.bytes);
++    errdefer a.free(scales);
++    return .{ .n = n, .k = k, .codes = codes, .scales = scales };
+ }
+ 
+ /// Concatenate output rows of compatible projections without converting or recalibrating either plane.
+ pub fn readStitched(a: std.mem.Allocator, store: anytype, prefix: []const u8, names: []const []const u8) !Micro {
+     if (names.len == 0 or names.len > 6) return error.UnexpectedTensor;
++    if (comptime @hasDecl(@TypeOf(store.*), "copyDirectMany")) {
++        return readStitchedDirect(a, store, prefix, names) catch readStitchedParts(a, store, prefix, names);
++    }
++    return readStitchedParts(a, store, prefix, names);
++}
++
++/// The stitched projection's planes filled straight from one merged O_DIRECT pass over its shard:
++/// the parts' weights and scales are reordered in memory, read as a few runs and sliced into the
++/// final codes/scales buffers (no per-tensor staging copy). Errors fall back to readStitchedParts.
++fn readStitchedDirect(a: std.mem.Allocator, store: anytype, prefix: []const u8, names: []const []const u8) !Micro {
++    var wbuf: [640]u8 = undefined;
++    var sbuf: [640]u8 = undefined;
++    var w_slices: [6][]const u8 = undefined;
++    var s_slices: [6][]const u8 = undefined;
++    var ns: [6]usize = undefined;
++    var k: usize = 0;
++    var n_total: usize = 0;
++    for (names, 0..) |name, i| {
++        const w = try store.tensor(try std.fmt.bufPrint(&wbuf, "{s}{s}.weight", .{ prefix, name }));
++        if (w.dtype != .f8_e4m3 or w.rank != 2 or w.dim(0) == 0 or w.dim(1) == 0 or w.dim(1) % 64 != 0)
++            return error.UnexpectedTensor;
++        const n = w.dim(0);
++        const part_k = w.dim(1);
++        const count = try std.math.mul(usize, n, part_k);
++        if (w.bytes.len != count) return error.UnexpectedTensor;
++        if (i != 0 and part_k != k) return error.UnexpectedTensor;
++        k = part_k;
++        ns[i] = n;
++        w_slices[i] = w.bytes;
++        const s = try store.tensor(try std.fmt.bufPrint(&sbuf, "{s}{s}.weight_scale", .{ prefix, name }));
++        if (!s.is(.u8, &.{ n, part_k / 32 }) or s.bytes.len != count / 32) return error.UnexpectedTensor;
++        s_slices[i] = s.bytes;
++        n_total = try std.math.add(usize, n_total, n);
++    }
++    const count = try std.math.mul(usize, n_total, k);
++    const codes = try a.alloc(u8, count);
++    errdefer a.free(codes);
++    const scales = try a.alloc(u8, count / 32);
++    errdefer a.free(scales);
++    var reqs: [12]wt.DirectReq = undefined;
++    var row: usize = 0;
++    for (0..names.len) |i| {
++        const n = ns[i];
++        const c = n * k;
++        reqs[2 * i] = .{ .dst = codes[row * k ..][0..c], .src = w_slices[i] };
++        reqs[2 * i + 1] = .{ .dst = scales[row * (k / 32) ..][0 .. c / 32], .src = s_slices[i] };
++        row += n;
++    }
++    try store.copyDirectMany(reqs[0 .. 2 * names.len]);
++    return .{ .n = n_total, .k = k, .codes = codes, .scales = scales };
++}
++
++/// Per-tensor path: each part's weight and scale read through the store's readDirect (or mmap)
++/// and then concatenated row-wise.
++fn readStitchedParts(a: std.mem.Allocator, store: anytype, prefix: []const u8, names: []const []const u8) !Micro {
+     var parts: [6]Micro = undefined;
+     var held: usize = 0;
+     defer for (parts[0..held]) |*part| part.deinit(a);
+@@ -59,30 +147,42 @@ pub fn readStitched(a: std.mem.Allocator, store: anytype, prefix: []const u8, na
+     const scales = try a.alloc(u8, count / 32);
+     var row: usize = 0;
+     for (parts[0..held]) |part| {
+-        @memcpy(codes[row * k ..][0..part.codes.len], part.codes);
+-        @memcpy(scales[row * (k / 32) ..][0..part.scales.len], part.scales);
++        parallelCopy(codes[row * k ..][0..part.codes.len], part.codes);
++        parallelCopy(scales[row * (k / 32) ..][0..part.scales.len], part.scales);
+         row += part.n;
+     }
+     return .{ .n = n, .k = k, .codes = codes, .scales = scales };
+ }
+ 
+-fn uploadMicro(a: std.mem.Allocator, d: *const cuda.Driver, value: Micro) !wt.Q4 {
+-    return projection.mxfp8(a, d, .{ .dtype = .f8_e4m3, .rank = 2, .shape = .{ value.n, value.k, 1, 1, 1 }, .bytes = value.codes }, .{ .dtype = .u8, .rank = 2, .shape = .{ value.n, value.k / 32, 1, 1, 1 }, .bytes = value.scales });
++fn projScratch(store: anytype, d: *const cuda.Driver, n: usize, k: usize) ?[]align(16) u8 {
++    if (comptime !@hasDecl(@TypeOf(store.*), "projPinned")) return null;
++    const npad_k = cuda.mxfp8.padded(n) * k;
++    return store.projPinned(d, npad_k + npad_k / 32) catch null;
++}
++
++fn uploadMicro(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, value: Micro) !wt.Q4 {
++    return projection.mxfp8(a, d, .{ .dtype = .f8_e4m3, .rank = 2, .shape = .{ value.n, value.k, 1, 1, 1 }, .bytes = value.codes }, .{ .dtype = .u8, .rank = 2, .shape = .{ value.n, value.k / 32, 1, 1, 1 }, .bytes = value.scales }, projScratch(store, d, value.n, value.k));
+ }
+ 
+-pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []const u8, n: usize, k: usize) !wt.Q4 {
++fn denseScratch(store: anytype, d: *const cuda.Driver, n: usize, k: usize) ?[]align(16) u8 {
++    if (comptime !@hasDecl(@TypeOf(store.*), "projPinned")) return null;
++    const need = std.math.mul(usize, cuda.nvfp4.padded(n), k * 2) catch return null;
++    return store.projPinned(d, need) catch null;
++}
++
++pub fn load(a: std.mem.Allocator, d: *const cuda.Driver, store: *wt.Store, prefix: []const u8, n: usize, k: usize) !wt.Q4 {
+     var buf: [512]u8 = undefined;
+     const t = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.weight", .{prefix}));
+     switch (t.dtype) {
+         .bf16 => {
+             if (!t.is(.bf16, &.{ n, k })) return error.UnexpectedTensor;
+-            return projection.dense(a, d, t);
++            return projection.dense(a, d, t, denseScratch(store, d, n, k));
+         },
+         .f8_e4m3 => {
+             var value = try readMicro(a, store, prefix);
+             defer value.deinit(a);
+             if (value.n != n or value.k != k) return error.UnexpectedTensor;
+-            return uploadMicro(a, d, value);
++            return uploadMicro(a, d, store, value);
+         },
+         .u32 => {
+             if (!t.is(.u32, &.{ n, k / 8 })) return error.UnexpectedTensor;
+@@ -96,15 +196,65 @@ pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []c
+     }
+ }
+ 
++/// loadStitched's f8 case through the store's reusable pinned scratch: the raw codes/scales read direct into its tail and
++/// mxfp8 packs into its front, so no per-layer pageable plane allocation, page faults or free sit in the load.
++fn loadStitchedPinned(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []const u8, names: []const []const u8, n: usize, k: usize) !wt.Q4 {
++    if (names.len == 0 or names.len > 6) return error.UnexpectedTensor;
++    var wbuf: [640]u8 = undefined;
++    var sbuf: [640]u8 = undefined;
++    var w_slices: [6][]const u8 = undefined;
++    var s_slices: [6][]const u8 = undefined;
++    var ns: [6]usize = undefined;
++    var n_total: usize = 0;
++    for (names, 0..) |name, i| {
++        const w = try store.tensor(try std.fmt.bufPrint(&wbuf, "{s}{s}.weight", .{ prefix, name }));
++        if (w.dtype != .f8_e4m3 or w.rank != 2 or w.dim(0) == 0 or w.dim(1) == 0 or w.dim(1) % 64 != 0) return error.UnexpectedTensor;
++        const rows = w.dim(0);
++        const part_k = w.dim(1);
++        const count = try std.math.mul(usize, rows, part_k);
++        if (w.bytes.len != count) return error.UnexpectedTensor;
++        if (i != 0 and part_k != k) return error.UnexpectedTensor;
++        ns[i] = rows;
++        w_slices[i] = w.bytes;
++        const s = try store.tensor(try std.fmt.bufPrint(&sbuf, "{s}{s}.weight_scale", .{ prefix, name }));
++        if (!s.is(.u8, &.{ rows, part_k / 32 }) or s.bytes.len != count / 32) return error.UnexpectedTensor;
++        s_slices[i] = s.bytes;
++        n_total = try std.math.add(usize, n_total, rows);
++    }
++    if (n_total != n) return error.UnexpectedTensor;
++    const count = try std.math.mul(usize, n, k);
++    const npad_k = try std.math.mul(usize, cuda.mxfp8.padded(n), k);
++    const packed_bytes = try std.math.add(usize, npad_k, npad_k / 32);
++    const raw_off = std.mem.alignForward(usize, packed_bytes, 64);
++    const need = try std.math.add(usize, raw_off, count + count / 32);
++    const scratch = try store.projPinned(d, need);
++    const codes: []u8 = scratch[raw_off..][0..count];
++    const scales: []u8 = scratch[raw_off + count ..][0 .. count / 32];
++    var reqs: [12]wt.DirectReq = undefined;
++    var row: usize = 0;
++    for (0..names.len) |i| {
++        const m = ns[i];
++        const c = m * k;
++        reqs[2 * i] = .{ .dst = codes[row * k ..][0..c], .src = w_slices[i] };
++        reqs[2 * i + 1] = .{ .dst = scales[row * (k / 32) ..][0 .. c / 32], .src = s_slices[i] };
++        row += m;
++    }
++    try store.copyDirectMany(reqs[0 .. 2 * names.len]);
++    return projection.mxfp8(a, d, .{ .dtype = .f8_e4m3, .rank = 2, .shape = .{ n, k, 1, 1, 1 }, .bytes = codes }, .{ .dtype = .u8, .rank = 2, .shape = .{ n, k / 32, 1, 1, 1 }, .bytes = scales }, scratch);
++}
++
+ pub fn loadStitched(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []const u8, names: []const []const u8, n: usize, k: usize) !wt.Q4 {
+     if (names.len == 0) return error.UnexpectedTensor;
+     var buf: [512]u8 = undefined;
+     const first = try store.tensor(try std.fmt.bufPrint(&buf, "{s}{s}.weight", .{ prefix, names[0] }));
+     if (first.dtype == .f8_e4m3) {
++        if (loadStitchedPinned(a, d, store, prefix, names, n, k)) |q| return q else |_| {}
+         var value = try readStitched(a, store, prefix, names);
+-        defer value.deinit(a);
++        errdefer value.deinit(a);
+         if (value.n != n or value.k != k) return error.UnexpectedTensor;
+-        return uploadMicro(a, d, value);
++        const q = try uploadMicro(a, d, store, value);
++        value.deinit(a);
++        return q;
+     }
+     if (first.dtype == .bf16) {
+         const bytes = try a.alloc(u8, try std.math.mul(usize, try std.math.mul(usize, n, k), 2));
+@@ -114,11 +264,11 @@ pub fn loadStitched(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, pre
+             const t = try store.tensor(try std.fmt.bufPrint(&buf, "{s}{s}.weight", .{ prefix, name }));
+             if (t.dtype != .bf16 or t.rank != 2 or t.dim(1) != k or t.bytes.len != t.dim(0) * k * 2 or t.bytes.len > bytes.len - at)
+                 return error.UnexpectedTensor;
+-            @memcpy(bytes[at..][0..t.bytes.len], t.bytes);
++            parallelCopy(bytes[at..][0..t.bytes.len], t.bytes);
+             at += t.bytes.len;
+         }
+         if (at != bytes.len) return error.UnexpectedTensor;
+-        return projection.dense(a, d, .{ .dtype = .bf16, .rank = 2, .shape = .{ n, k, 1, 1, 1 }, .bytes = bytes });
++        return projection.dense(a, d, .{ .dtype = .bf16, .rank = 2, .shape = .{ n, k, 1, 1, 1 }, .bytes = bytes }, denseScratch(store, d, n, k));
+     }
+     if (first.dtype != .u32) return error.UnsupportedQuantization;
+     const planes = try wt.stitch(a, store, prefix, names);
+@@ -161,7 +311,7 @@ pub fn loadCut(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, pref
+     defer a.free(bytes);
+     const rows = if (axis == .rows) cut.width() else n;
+     const cols = if (axis == .rows) k else cut.width();
+-    var value = try projection.dense(a, d, .{ .dtype = .bf16, .rank = 2, .shape = .{ rows, cols, 1, 1, 1 }, .bytes = bytes });
++    var value = try projection.dense(a, d, .{ .dtype = .bf16, .rank = 2, .shape = .{ rows, cols, 1, 1, 1 }, .bytes = bytes }, denseScratch(store, d, rows, cols));
+     if (axis == .rows) value.native.?.sk = cuda.qmmf.splitK(n, k);
+     return value;
+ }
+@@ -226,7 +376,7 @@ pub fn loadStitchedCut(a: std.mem.Allocator, d: *const cuda.Driver, store: anyty
+     const view = try cuda.qmmf.pinned(cuda.modelopt.bf16Weight(0, n, k), sk);
+     const bytes = try stitchCut(a, store, prefix, parts, ranges, n, k);
+     defer a.free(bytes);
+-    var p = try projection.dense(a, d, .{ .dtype = .bf16, .rank = 2, .shape = .{ n, k, 1, 1, 1 }, .bytes = bytes });
++    var p = try projection.dense(a, d, .{ .dtype = .bf16, .rank = 2, .shape = .{ n, k, 1, 1, 1 }, .bytes = bytes }, denseScratch(store, d, n, k));
+     p.native.?.sk = view.sk;
+     return p;
+ }
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index 8950b67..659dc75 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -111,6 +111,8 @@ pub const Engine = struct {
+     table: embed.Table,
+     mixer: HcW,
+     head_q: Q4,
++    /// During a load: the BF16 lm_head bytes read once for the dense head, in the MTP draft head's hands until it is done.
++    head_raw: ?[]u8 = null,
+     /// The two-stage verify head (cuda_head2.zig), null: off.
+     head2: ?*@import("cuda_head2.zig").Head2,
+     eos: i64,
+@@ -164,12 +166,31 @@ pub const Engine = struct {
+         errdefer for (e.layers[0..e.n_layers]) |*l| l.free(gpa);
+         e.model_dir = try gpa.dupe(u8, model_dir);
+         errdefer gpa.free(e.model_dir);
++        e.head_raw = null;
+         e.store = try Store.open(gpa, io, e.model_dir);
+         errdefer e.store.deinit();
+         try e.store.detectNorms();
+         const weight = try e.store.tensor(embed.weight_name);
+         if (weight.dtype == .bf16) {
+-            e.table = try embed.Table.uploadDense(driver, weight);
++            // the table is a pure copy: O_DIRECT+stages beats the mmap fault crawl (bench: 11.5 vs 1.0 GiB/s)
++            if (e.store.uploadDirect(driver, stream.*, embed.weight_name)) |w| {
++                if (weight.rank != 2 or weight.dim(0) == 0 or weight.dim(1) == 0 or weight.dim(1) % 8 != 0) {
++                    var escape = w;
++                    escape.free();
++                    return error.UnexpectedTensor;
++                }
++                e.table = .{
++                    .w = w,
++                    .s = .{ .d = driver, .ptr = 0, .len = 0 },
++                    .b = .{ .d = driver, .ptr = 0, .len = 0 },
++                    .rows = weight.dim(0),
++                    .dims = weight.dim(1),
++                    .dense = true,
++                };
++            } else |err| {
++                std.log.warn("flashnext: direct embed upload fell back to mmap ({s})", .{@errorName(err)});
++                e.table = try embed.Table.uploadDense(driver, weight);
++            }
+         } else {
+             const scales = try e.store.tensor(embed.scales_name);
+             const biases = try e.store.tensor(embed.biases_name);
+@@ -180,9 +201,29 @@ pub const Engine = struct {
+         e.mixer = try loadHc(gpa, driver, &e.store, "language_model.model.hyper_connection_mixer", false);
+         errdefer e.mixer.free();
+         const head_tensor = try e.store.tensor("language_model.lm_head.weight");
++        var head_raw: ?[]u8 = null;
++        errdefer if (head_raw) |b| gpa.free(b);
+         if (head_tensor.dtype == .bf16) {
+             if (!head_tensor.is(.bf16, &.{ vocab, dims })) return error.UnexpectedTensor;
+-            e.head_q = try @import("cuda_projection.zig").dense(gpa, driver, if (try @import("cuda_head.zig").enabled()) try @import("cuda_head.zig").shard(head_tensor, world, rank) else head_tensor);
++            var head_src = head_tensor;
++            if (@import("core").direct_gather.enabled()) {
++                if (gpa.alloc(u8, head_tensor.bytes.len)) |buf| {
++                    if (e.store.copyDirectMany(&.{.{ .dst = buf, .src = head_tensor.bytes }})) |_| {
++                        head_raw = buf;
++                        head_src.bytes = buf;
++                    } else |_| gpa.free(buf);
++                } else |_| {}
++            }
++            const head_for_q = if (try @import("cuda_head.zig").enabled()) try @import("cuda_head.zig").shard(head_src, world, rank) else head_src;
++            const chunk_rows: usize = 16384;
++            var head_done = false;
++            if (std.math.mul(usize, chunk_rows, dims * 4)) |stage_need| {
++                if (e.store.projPinned(driver, stage_need)) |stage| {
++                    e.head_q = try @import("cuda_projection.zig").denseChunked(gpa, driver, head_for_q, stage, chunk_rows);
++                    head_done = true;
++                } else |_| {}
++            } else |_| {}
++            if (!head_done) e.head_q = try @import("cuda_projection.zig").dense(gpa, driver, head_for_q, null);
+         } else {
+             if (try @import("cuda_head.zig").enabled()) return error.BadHeadSharding;
+             var buf: [80]u8 = undefined;
+@@ -196,9 +237,14 @@ pub const Engine = struct {
+         errdefer e.head_q.free();
+         e.head2 = null;
+         if (head_tensor.dtype == .bf16 and world == 1 and !(try @import("cuda_head.zig").enabled()) and @import("cuda_head2.zig").enabled()) {
+-            e.head2 = try @import("cuda_head2.zig").Head2.load(gpa, driver, head_tensor.bytes);
++            const hbytes = if (head_raw) |b| b else head_tensor.bytes;
++            e.head2 = try @import("cuda_head2.zig").Head2.load(gpa, driver, hbytes);
+             @import("cuda_head2.zig").current = e.head2;
+         }
++        if (head_raw) |b| {
++            if (world == 1) e.head_raw = b else gpa.free(b);
++            head_raw = null;
++        }
+         errdefer if (e.head2) |h2| h2.free(gpa);
+         var pack_mod = try cuda.Module.load(driver, cuda.kernels.experts_pack);
+         defer pack_mod.unload();
+@@ -234,6 +280,7 @@ pub const Engine = struct {
+     }
+ 
+     pub fn deinit(e: *Engine) void {
++        if (e.head_raw) |b| e.gpa.free(b);
+         e.round_graph.clear();
+         e.graphs.clear(e.gpa);
+         e.pockets.deinit();
+@@ -251,6 +298,19 @@ pub const Engine = struct {
+         e.gpa.destroy(e);
+     }
+ 
++    /// The BF16 lm_head bytes the load kept for the MTP draft head (null before they are read or after release).
++    pub fn headRaw(e: *const Engine) ?[]const u8 {
++        return e.head_raw;
++    }
++
++    /// Release lm_head's raw bytes once the MTP draft head has taken its rows.
++    pub fn dropHeadRaw(e: *Engine) void {
++        if (e.head_raw) |b| {
++            e.gpa.free(b);
++            e.head_raw = null;
++        }
++    }
++
+     /// Layer `layer`'s pocket for every pass: gate rows, up rows and outputs fp32 [n, dims], the first `used` live.
+     pub fn setPocket(e: *Engine, layer: usize, gate: []const f32, up: []const f32, down: []const f32, used: usize) !void {
+         try e.pockets.set(e.driver, e.stream, layer, gate, up, down, used);
+diff --git a/zig/src/families/flashnext/cuda_prompt_wt.zig b/zig/src/families/flashnext/cuda_prompt_wt.zig
+index 423194b..1ec0d6a 100644
+--- a/zig/src/families/flashnext/cuda_prompt_wt.zig
++++ b/zig/src/families/flashnext/cuda_prompt_wt.zig
+@@ -1,6 +1,8 @@
+ //! Checkpoint bytes for one drafts-off prompt: the safetensors reader and the quantized linears.
+ 
+ const std = @import("std");
++const builtin = @import("builtin");
++const platform = @import("sys");
+ const cuda = @import("cuda");
+ const core = @import("core");
+ const hc = @import("cuda_hc.zig");
+@@ -58,9 +60,14 @@ const Tensor = core.safetensors.Tensor;
+ 
+ const Held = struct { rel: []u8, file: Shard };
+ 
+-/// MADV_WILLNEED over `bytes` one 128 KiB readahead window a call: one call over a whole tensor reads its first window.
++/// Readahead over `bytes`, one 128 KiB window a call: on Linux MADV_WILLNEED, on Windows PrefetchVirtualMemory.
+ fn prefetch(bytes: []const u8) void {
+-    if (@import("builtin").os.tag != .linux or bytes.len == 0) return;
++    if (bytes.len == 0) return;
++    if (builtin.os.tag == .windows) {
++        platform.memory.prefetch(bytes);
++        return;
++    }
++    if (builtin.os.tag != .linux) return;
+     const page = std.heap.pageSize();
+     const step = 128 << 10;
+     const lo = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr), page);
+@@ -99,6 +106,8 @@ pub fn dropPageCache(io: std.Io, dir: []const u8, keep: anytype) void {
+     core.checkpoint.cache.directory(io, dir, keep);
+ }
+ 
++pub const DirectReq = struct { dst: []u8, src: []const u8 };
++
+ pub const Store = struct {
+     gpa: std.mem.Allocator,
+     io: std.Io,
+@@ -109,6 +118,10 @@ pub const Store = struct {
+     held: std.ArrayList(Held) = .empty, // as many shards as one layer's borrowed planes span (no fixed cap)
+     /// Pinned upload staging for this store's loaders, grown on demand; freed by dropStaging or deinit.
+     staging: ?cuda.HostBuffer = null,
++    /// Reusable pinned scratch for projection packing/upload, grown on demand; freed by loaded()/deinit().
++    proj_staging: ?cuda.HostBuffer = null,
++    /// Reusable aligned O_DIRECT staging for copyDirectMany, grown on demand; freed by loaded()/deinit().
++    direct_stage: ?core.direct_io.Buffer = null,
+     /// Shards a load already opened, kept open until it ends (loaded or deinit): reopening one parses its header again.
+     released: std.ArrayList(Held) = .empty,
+     norm_offset: f32 = 0,
+@@ -155,6 +168,8 @@ pub const Store = struct {
+ 
+     pub fn deinit(self: *Store) void {
+         self.dropStaging();
++        self.dropProjStaging();
++        self.dropDirectStage();
+         self.release();
+         self.held.deinit(self.gpa);
+         self.closeReleased();
+@@ -177,9 +192,29 @@ pub const Store = struct {
+         self.staging = null;
+     }
+ 
++    /// `len` bytes of reusable pinned projection scratch, grown on demand (never shared with experts' staging).
++    pub fn projPinned(self: *Store, d: *const cuda.Driver, len: usize) ![]align(16) u8 {
++        if (self.proj_staging) |p| if (p.d == d and p.bytes.len >= len) return p.bytes[0..len];
++        self.dropProjStaging();
++        self.proj_staging = try cuda.HostBuffer.alloc(d, len);
++        return self.proj_staging.?.bytes[0..len];
++    }
++
++    fn dropProjStaging(self: *Store) void {
++        if (self.proj_staging) |*p| p.free();
++        self.proj_staging = null;
++    }
++
++    fn dropDirectStage(self: *Store) void {
++        if (self.direct_stage) |s| self.gpa.free(s);
++        self.direct_stage = null;
++    }
++
+     /// A finished load: the pinned staging freed, borrowed planes released, every open shard closed.
+     pub fn loaded(self: *Store) void {
+         self.dropStaging();
++        self.dropProjStaging();
++        self.dropDirectStage();
+         self.release();
+         self.closeReleased();
+         self.closeFile();
+@@ -199,6 +234,19 @@ pub const Store = struct {
+         self.held.clearRetainingCapacity();
+     }
+ 
++    /// Moves the held shards into the open cache without advising their mappings (the O_DIRECT paths never
++    /// faulted the planes: an madvise over whole multi-GB shards cost ~52 ms per layer for no pages).
++    pub fn releaseMoved(self: *Store) void {
++        for (self.held.items) |h| {
++            self.released.append(self.gpa, h) catch {
++                var kept = h.file;
++                kept.close();
++                self.gpa.free(h.rel);
++            };
++        }
++        self.held.clearRetainingCapacity();
++    }
++
+     fn closeReleased(self: *Store) void {
+         for (self.released.items) |*h| {
+             h.file.close();
+@@ -330,8 +378,196 @@ pub const Store = struct {
+         @memcpy(out, t.bytes);
+         return out;
+     }
++
++    /// Upload one named tensor without faulting its mmap pages: O_DIRECT pread into two reusable
++    /// pinned stages with async H2D per 64MiB chunk — one thread reaches the disk's full sequential
++    /// rate (the buffered mmap fault path crawls at ~1.1 GiB/s, the pageable fromHost bounce pays
++    /// three serial copies). Head/tail sub-page slivers come from the borrowed map. Errors fall
++    /// back to the mmap path at the caller.
++    pub fn uploadDirect(self: *Store, driver: *const cuda.Driver, stream: cuda.Stream, requested: []const u8) !cuda.DeviceBuffer {
++        const t = try self.hold(requested); // header-only borrow: no data page is touched to learn the range
++        const owner = for (self.held.items) |*h| {
++            const lo = @intFromPtr(h.file.f.map.memory.ptr);
++            const hi = lo + h.file.f.map.memory.len;
++            const p = @intFromPtr(t.bytes.ptr);
++            if (p >= lo and p < hi) break h;
++        } else return error.MissingTensor;
++        const memory = owner.file.f.map.memory;
++        // t.bytes lives in the whole-file mmap (File.get = memory[data+begin..]), so its offset
++        // from the map base is already the absolute file offset; adding the header again reads a
++        // header-length-shifted window.
++        const file_off: usize = @intFromPtr(t.bytes.ptr) - @intFromPtr(memory.ptr);
++        const len = t.bytes.len;
++        const page: usize = 4096;
++        if (len < 2 * page) return error.TooSmallForDirect;
++        const a_start = std.mem.alignForward(usize, file_off, page);
++        const a_end = std.mem.alignBackward(usize, file_off + len, page);
++        if (a_end <= a_start) return error.TooSmallForDirect;
++        const fd = directOpen(owner.file.f.path.ptr);
++        if (fd < 0) return error.DirectOpenFailed;
++        defer _ = directClose(fd);
++        var dev = try cuda.DeviceBuffer.alloc(driver, len);
++        errdefer dev.free();
++        var stages = [_]cuda.copy_source.Stage{ .{}, .{} };
++        defer for (&stages) |*s| s.deinit();
++        var k: usize = 0;
++        const head = a_start - file_off; // < page: the unaligned prefix, straight from the borrowed map
++        if (head > 0) {
++            const s = &stages[k % 2];
++            k += 1;
++            const buf = try s.take(driver, head);
++            @memcpy(buf, t.bytes[0..head]);
++            try s.copyRangeTo(dev, 0, 0, head, stream);
++        }
++        const span = a_end - a_start;
++        const chunk: usize = 64 << 20;
++        var at: usize = 0;
++        while (at < span) : (k += 1) {
++            const n = @min(chunk, span - at);
++            const s = &stages[k % 2];
++            const buf = try s.take(driver, n);
++            const got = directPread(fd, buf.ptr, n, @intCast(a_start + at));
++            if (got < 0 or @as(usize, @intCast(got)) != n) return error.DirectReadShort;
++            try s.copyRangeTo(dev, a_start + at - file_off, 0, n, stream);
++            at += n;
++        }
++        const tail_off = a_end - file_off; // < page sliver at the end, again from the map
++        if (tail_off < len) {
++            const s = &stages[k % 2];
++            const buf = try s.take(driver, len - tail_off);
++            @memcpy(buf, t.bytes[tail_off..]);
++            try s.copyRangeTo(dev, tail_off, 0, len - tail_off, stream);
++        }
++        for (&stages) |*s| try s.wait(); // every byte proved on the device before the buffers may die
++        return dev;
++    }
++
++    /// Read a borrowed tensor's bytes through O_DIRECT into a plain host buffer, never faulting its
++    /// mmap pages. `bytes` is a slice already obtained from `tensor()` (which has set `self.file` to
++    /// the owning shard) — this function never changes shard state, unlike `hold()`. The caller owns
++    /// the returned slice (free with `a.free`). Small tensors fall back to the map at the caller.
++    pub fn readDirect(self: *Store, a: std.mem.Allocator, bytes: []const u8) ![]u8 {
++        const cur = self.file orelse return error.NoShard;
++        const memory = cur.f.map.memory;
++        const lo = @intFromPtr(memory.ptr);
++        const hi = lo + memory.len;
++        const p = @intFromPtr(bytes.ptr);
++        if (p < lo or p >= hi or p + bytes.len > hi) return error.MissingTensor;
++        // t.bytes points into the whole-file mmap, so p-lo is already the absolute file offset
++        // (header included); adding the header again reads a header-length-shifted window.
++        const file_off: u64 = @intCast(p - lo);
++        const len = bytes.len;
++        if (len < 2 * core.direct_io.alignment) return error.TooSmallForDirect;
++        var f = try core.direct_io.File.open(cur.f.path);
++        defer f.close();
++        const buf = try a.alignedAlloc(u8, .fromByteUnits(core.direct_io.alignment), core.direct_io.span(file_off, len));
++        defer a.free(buf);
++        const got = try f.read(buf, file_off, len);
++        const out = try a.alloc(u8, len);
++        errdefer a.free(out);
++        @memcpy(out, got);
++        return out;
++    }
++
++    /// The reusable aligned staging copyDirectMany reads each run into, grown on demand.
++    fn directStage(self: *Store, need: usize) !core.direct_io.Buffer {
++        if (self.direct_stage) |s| if (s.len >= need) return s[0..need];
++        self.dropDirectStage();
++        const cap = std.mem.alignForward(usize, need, 1 << 20);
++        const buf = try self.gpa.alignedAlloc(u8, .fromByteUnits(core.direct_io.alignment), cap);
++        self.direct_stage = buf;
++        return buf[0..need];
++    }
++
++    /// Copy several tensors of the current shard into their destinations with one O_DIRECT pass:
++    /// requests are ordered by file offset and merged into runs (gaps of at most 64 KiB absorbed),
++    /// each run is read in 64 MiB chunks into the reusable aligned stage and sliced into place.
++    /// Every `src` must be a tensor of `self.file`'s shard, obtained from `tensor()`.
++    pub fn copyDirectMany(self: *Store, reqs: []const DirectReq) !void {
++        if (reqs.len == 0) return;
++        if (reqs.len > 32) return error.TooManyDirectReqs;
++        const cur = self.file orelse return error.NoShard;
++        const memory = cur.f.map.memory;
++        const lo = @intFromPtr(memory.ptr);
++        const hi = lo + memory.len;
++        // non-empty requests ordered by file offset (insertion sort; at most 32 entries)
++        var order: [32]usize = undefined;
++        var offs: [32]u64 = undefined;
++        var count: usize = 0;
++        for (reqs, 0..) |r, i| {
++            if (r.dst.len != r.src.len) return error.UnexpectedTensor;
++            if (r.src.len == 0) continue;
++            const p = @intFromPtr(r.src.ptr);
++            if (p < lo or p >= hi or p + r.src.len > hi) return error.MissingTensor;
++            const off: u64 = @intCast(p - lo);
++            var j: usize = count;
++            while (j > 0 and offs[j - 1] > off) : (j -= 1) {
++                offs[j] = offs[j - 1];
++                order[j] = order[j - 1];
++            }
++            offs[j] = off;
++            order[j] = i;
++            count += 1;
++        }
++        if (count == 0) return;
++        var f = try core.direct_io.File.open(cur.f.path);
++        defer f.close();
++        const chunk: usize = 64 << 20;
++        const gap_merge: u64 = 64 * 1024;
++        var idx: usize = 0;
++        while (idx < count) {
++            const run_off = offs[idx];
++            var run_end: u64 = offs[idx] + reqs[order[idx]].src.len;
++            var end_idx = idx + 1;
++            while (end_idx < count) : (end_idx += 1) {
++                const o = offs[end_idx];
++                if (o > run_end + gap_merge) break;
++                const e = o + reqs[order[end_idx]].src.len;
++                if (e > run_end) run_end = e;
++            }
++            var at: u64 = run_off;
++            while (at < run_end) {
++                const n: usize = @intCast(@min(@as(u64, chunk), run_end - at));
++                const buf = try self.directStage(core.direct_io.span(at, n));
++                const got = try f.read(buf, at, n);
++                const seg_end = at + n;
++                for (idx..end_idx) |k| {
++                    const r = reqs[order[k]];
++                    const r_off = offs[k];
++                    const r_end = r_off + r.src.len;
++                    const a0 = @max(r_off, at);
++                    const b0 = @min(r_end, seg_end);
++                    if (a0 < b0) {
++                        const d0: usize = @intCast(a0 - r_off);
++                        const s0: usize = @intCast(a0 - at);
++                        const len: usize = @intCast(b0 - a0);
++                        @memcpy(r.dst[d0..][0..len], got[s0..][0..len]);
++                    }
++                }
++                at = seg_end;
++            }
++            idx = end_idx;
++        }
++    }
+ };
+ 
++/// O_DIRECT through the platform layer (the same route as core/direct_io.zig): on Linux it is
++/// std.c.O's per-target DIRECT bit, on Windows win_c.zig maps it to FILE_FLAG_NO_BUFFERING and
++/// pread to OVERLAPPED ReadFile. Elsewhere a direct open is refused and the caller falls back to
++/// the mmap upload path.
++fn directOpen(path: [*:0]const u8) platform.c.fd_t {
++    if (builtin.os.tag != .linux and builtin.os.tag != .windows) return -1;
++    return platform.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECT = true });
++}
++
++fn directPread(fd: platform.c.fd_t, buf: [*]u8, count: usize, off: i64) isize {
++    return platform.c.pread(fd, buf, count, @intCast(off));
++}
++
++fn directClose(fd: platform.c.fd_t) c_int {
++    return platform.c.close(fd);
++}
++
+ pub const Face = struct {
+     w: []const u8,
+     s: []const u8,
+@@ -436,7 +672,7 @@ pub fn asF32(gpa: std.mem.Allocator, t: Tensor) ![]f32 {
+     return out;
+ }
+ 
+-pub fn uploadQ4(gpa: std.mem.Allocator, driver: *cuda.Driver, words: []const u8, scales: []const u8, biases: []const u8, n: usize, k8: usize) !Q4 {
++pub fn uploadQ4(gpa: std.mem.Allocator, driver: *const cuda.Driver, words: []const u8, scales: []const u8, biases: []const u8, n: usize, k8: usize) !Q4 {
+     var lane = try qmm.pack(gpa, words, scales, biases, n, k8);
+     defer lane.deinit(gpa);
+     var w = try cuda.DeviceBuffer.fromHost(driver, lane.weight);
+@@ -526,25 +762,51 @@ pub fn loadHc(gpa: std.mem.Allocator, driver: *cuda.Driver, store: *Store, prefi
+     return .{ .scale = scale_b, .down = down_q, .up = up_q, .n_down = n, .has_inj = @intFromBool(inject) };
+ }
+ 
++/// A dense BF16 weight's raw bytes in the tail of the reusable pinned projection scratch, its packed image at the front:
++/// the host read lands in already-faulted pinned memory and the pack reads it without a fresh pageable allocation.
++fn denseRaw(store: *Store, d: *const cuda.Driver, gpa: std.mem.Allocator, n: usize, k: usize) !struct { scratch: ?[]align(16) u8, bytes: []u8, owned: bool } {
++    const packed_need = std.math.mul(usize, cuda.nvfp4.padded(n), k * 2) catch return error.UnexpectedTensor;
++    const raw_off = std.mem.alignForward(usize, packed_need, 64);
++    const raw_len = std.math.mul(usize, n, k) catch return error.UnexpectedTensor;
++    const total = std.math.add(usize, raw_off, raw_len * 2) catch return error.UnexpectedTensor;
++    if (store.projPinned(d, total)) |buf| {
++        const raw: []align(16) u8 = @alignCast(buf[raw_off..][0 .. raw_len * 2]);
++        return .{ .scratch = buf, .bytes = raw, .owned = false };
++    } else |_| {}
++    return .{ .scratch = null, .bytes = try gpa.alloc(u8, raw_len * 2), .owned = true };
++}
++
++/// Read a tensor's bytes past the page cache into `dst`, falling back to the mapping.
++fn readInto(store: *Store, dst: []u8, tensor: Tensor) void {
++    if (core.direct_gather.enabled()) {
++        store.copyDirectMany(&.{.{ .dst = dst, .src = tensor.bytes }}) catch {
++            @memcpy(dst, tensor.bytes);
++        };
++    } else @memcpy(dst, tensor.bytes);
++}
++
+ fn loadDenseHc(gpa: std.mem.Allocator, driver: *cuda.Driver, store: *Store, prefix: []const u8, inject: bool) !HcW {
+     const projection = @import("cuda_projection.zig");
+     var buf: [200]u8 = undefined;
+     const n = low + if (inject) streams else @as(usize, 0);
+-    const data = try gpa.alloc(u8, n * wide * 2);
+-    defer gpa.free(data);
+     const down = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.input_mix_weight_down.weight", .{prefix}));
+     if (!down.is(.bf16, &.{ low, wide }) or down.bytes.len != low * wide * 2) return error.UnexpectedTensor;
+-    @memcpy(data[0..down.bytes.len], down.bytes);
++    const dsch = try denseRaw(store, driver, gpa, n, wide);
++    defer if (dsch.owned) gpa.free(dsch.bytes);
++    readInto(store, dsch.bytes[0..down.bytes.len], down);
+     if (inject) {
+         const inj = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.block_inject_weight.weight", .{prefix}));
+         if (!inj.is(.bf16, &.{ streams, wide }) or inj.bytes.len != streams * wide * 2) return error.UnexpectedTensor;
+-        @memcpy(data[low * wide * 2 ..], inj.bytes);
++        readInto(store, dsch.bytes[low * wide * 2 ..], inj);
+     }
+-    var dq = try projection.dense(gpa, driver, .{ .dtype = .bf16, .rank = 2, .shape = .{ n, wide, 1, 1, 1 }, .bytes = data });
++    var dq = try projection.dense(gpa, driver, .{ .dtype = .bf16, .rank = 2, .shape = .{ n, wide, 1, 1, 1 }, .bytes = dsch.bytes }, dsch.scratch);
+     errdefer dq.free();
+     const up = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.input_mix_weight_up.weight", .{prefix}));
+-    if (!up.is(.bf16, &.{ wide, low })) return error.UnexpectedTensor;
+-    var uq = try projection.dense(gpa, driver, up);
++    if (!up.is(.bf16, &.{ wide, low }) or up.bytes.len != wide * low * 2) return error.UnexpectedTensor;
++    const usch = try denseRaw(store, driver, gpa, wide, low);
++    defer if (usch.owned) gpa.free(usch.bytes);
++    readInto(store, usch.bytes, up);
++    var uq = try projection.dense(gpa, driver, .{ .dtype = .bf16, .rank = 2, .shape = .{ wide, low, 1, 1, 1 }, .bytes = usch.bytes }, usch.scratch);
+     errdefer uq.free();
+     const gamma = try store.normScale(gpa, try store.tensor(try std.fmt.bufPrint(&buf, "{s}.hc_norm.weight", .{prefix})));
+     defer gpa.free(gamma);
+diff --git a/zig/src/families/flashnext/cuda_qmm.zig b/zig/src/families/flashnext/cuda_qmm.zig
+index f54c2ca..5ce6626 100644
+--- a/zig/src/families/flashnext/cuda_qmm.zig
++++ b/zig/src/families/flashnext/cuda_qmm.zig
+@@ -5,8 +5,6 @@ const cuda = @import("cuda");
+ 
+ pub const group: usize = 32;
+ 
+-const offsets = [8]u32{ 0, 8, 16, 24, 1, 9, 17, 25 };
+-
+ /// LaneTile<32, 16, 64, 1, 4, 4>::SMEM. One by four warps, four stages.
+ pub const smem: u32 = 9472;
+ pub const threads: u32 = 128;
+@@ -29,13 +27,48 @@ pub const Packed = struct {
+     }
+ };
+ 
+-fn nibble(words: []const u8, k8: usize, col: usize, pos: usize) u32 {
+-    const word_i = pos / 8;
+-    const shift: u5 = @intCast((pos % 8) * 4);
+-    const off = (col * k8 + word_i) * 4;
+-    const word = std.mem.readInt(u32, words[off..][0..4], .little);
+-    return (word >> shift) & 0xF;
+-}
++/// Rows [c0, c1) of the lane layout: each col's 4 words per group are read once and their eight
++/// nibbles placed as the tile's 4 outputs; cols write disjoint bytes, so ranges run in parallel.
++const PackRange = struct {
++    weight: []u8,
++    scales_out: []u8,
++    biases_out: []u8,
++    words: []const u8,
++    scales: []const u8,
++    biases: []const u8,
++    kg: usize,
++    k8: usize,
++    npad: usize,
++
++    fn run(self: *const PackRange, c0: usize, c1: usize) void {
++        for (c0..c1) |col| {
++            const tile = col / 64;
++            const inner = col % 64;
++            const j = inner / 8;
++            const r = inner % 8;
++            const row = col * self.k8 * 4;
++            for (0..self.kg) |g| {
++                var ws: [4]u32 = undefined;
++                inline for (0..4) |i| ws[i] = std.mem.readInt(u32, self.words[row + (g * 4 + i) * 4 ..][0..4], .little);
++                for (0..4) |c| {
++                    const lo: u5 = @intCast(8 * c);
++                    const hi: u5 = @intCast(8 * c + 4);
++                    var bits: u32 = 0;
++                    inline for (0..4) |i| {
++                        bits |= ((ws[i] >> lo) & 0xF) << @intCast(4 * i);
++                        bits |= ((ws[i] >> hi) & 0xF) << @intCast(4 * (i + 4));
++                    }
++                    const dst = (((tile * self.kg + g) * 8 + j) * 32 + r * 4 + c) * 4;
++                    std.mem.writeInt(u32, self.weight[dst..][0..4], bits, .little);
++                }
++                const src = (col * self.kg + g) * 2;
++                const dst = (g * self.npad + col) * 2;
++                @memcpy(self.scales_out[dst..][0..2], self.scales[src..][0..2]);
++                @memcpy(self.biases_out[dst..][0..2], self.biases[src..][0..2]);
++            }
++        }
++    }
++};
+ 
+ /// MLX (n, k/8) words and (n, k/32) scales and biases -> the lane layout. n is padded to 128.
+ pub fn pack(gpa: std.mem.Allocator, words: []const u8, scales: []const u8, biases: []const u8, n: usize, k8: usize) !Packed {
+@@ -48,38 +81,43 @@ pub fn pack(gpa: std.mem.Allocator, words: []const u8, scales: []const u8, biase
+     const tiles = npad / 64;
+     const weight = try gpa.alloc(u8, tiles * kg * 8 * 32 * 4);
+     errdefer gpa.free(weight);
+-    @memset(weight, 0);
+-    for (0..n) |col| {
++    const scales_out = try gpa.alloc(u8, kg * npad * 2);
++    errdefer gpa.free(scales_out);
++    const biases_out = try gpa.alloc(u8, kg * npad * 2);
++    errdefer gpa.free(biases_out);
++    // Only the padded rows past n are zeroed: every other byte is written below.
++    for (n..npad) |col| {
+         const tile = col / 64;
+         const inner = col % 64;
+         const j = inner / 8;
+         const r = inner % 8;
+         for (0..kg) |g| {
+             for (0..4) |c| {
+-                var bits: u32 = 0;
+-                for (0..8) |p| {
+-                    const pos = g * group + 2 * c + offsets[p];
+-                    bits |= nibble(words, k8, col, pos) << @intCast(p * 4);
+-                }
+-                const idx = r * 4 + c;
+-                const dst = (((tile * kg + g) * 8 + j) * 32 + idx) * 4;
+-                std.mem.writeInt(u32, weight[dst..][0..4], bits, .little);
++                const dst = (((tile * kg + g) * 8 + j) * 32 + r * 4 + c) * 4;
++                std.mem.writeInt(u32, weight[dst..][0..4], 0, .little);
+             }
++            const dst = (g * npad + col) * 2;
++            @memset(scales_out[dst..][0..2], 0);
++            @memset(biases_out[dst..][0..2], 0);
+         }
+     }
+-    const scales_out = try gpa.alloc(u8, kg * npad * 2);
+-    errdefer gpa.free(scales_out);
+-    const biases_out = try gpa.alloc(u8, kg * npad * 2);
+-    errdefer gpa.free(biases_out);
+-    @memset(scales_out, 0);
+-    @memset(biases_out, 0);
+-    for (0..kg) |g| {
+-        for (0..n) |col| {
+-            const src = (col * kg + g) * 2;
+-            const dst = (g * npad + col) * 2;
+-            @memcpy(scales_out[dst..][0..2], scales[src..][0..2]);
+-            @memcpy(biases_out[dst..][0..2], biases[src..][0..2]);
++    const job: PackRange = .{ .weight = weight, .scales_out = scales_out, .biases_out = biases_out, .words = words, .scales = scales, .biases = biases, .kg = kg, .k8 = k8, .npad = npad };
++    const workers = 16;
++    const nthreads: usize = if (weight.len >= (4 << 20) and n >= workers) @min(@min(std.Thread.getCpuCount() catch 1, workers), @max(1, n / 256)) else 1;
++    if (nthreads <= 1) {
++        job.run(0, n);
++    } else {
++        var handles: [workers]?std.Thread = @splat(null);
++        for (1..nthreads) |t| {
++            const c0 = n * t / nthreads;
++            const c1 = n * (t + 1) / nthreads;
++            handles[t] = std.Thread.spawn(.{}, PackRange.run, .{ &job, c0, c1 }) catch blk: {
++                job.run(c0, c1);
++                break :blk null;
++            };
+         }
++        job.run(0, n / nthreads);
++        for (handles[1..nthreads]) |h| if (h) |th| th.join();
+     }
+     return .{ .weight = weight, .scales = scales_out, .biases = biases_out, .n = n, .k = k, .npad = npad };
+ }
+diff --git a/zig/src/families/flashnext/cuda_rank_memory.zig b/zig/src/families/flashnext/cuda_rank_memory.zig
+index bad76b1..38719ad 100644
+--- a/zig/src/families/flashnext/cuda_rank_memory.zig
++++ b/zig/src/families/flashnext/cuda_rank_memory.zig
+@@ -6,29 +6,102 @@ const wt = @import("cuda_prompt_wt.zig");
+ const dense_split = @import("cuda_dense_split.zig");
+ const Entry = core.safetensors.Entry;
+ 
+-pub fn estimate(a: std.mem.Allocator, io: std.Io, dir: []const u8, world: usize, rank: usize) !u64 {
+-    if ((world != 1 and world != 2) or rank >= world) return error.BadRank;
+-    var store = try wt.Store.open(a, io, dir);
+-    defer store.deinit();
+-    const split = try dense_split.applies(&store, world);
+-    const wm = store.parsed.value.object.get("weight_map") orelse return error.MissingTensor;
+-    var files: std.StringHashMapUnmanaged(void) = .empty;
+-    defer files.deinit(a);
+-    var wi = wm.object.iterator();
+-    while (wi.next()) |item| try files.put(a, item.value_ptr.string, {});
+-    var total: u64 = 0;
+-    var fi = files.keyIterator();
+-    while (fi.next()) |name| {
+-        const path = try std.fs.path.join(a, &.{ dir, name.* });
+-        defer a.free(path);
+-        var file = try core.safetensors.File.open(a, io, path);
+-        defer file.close(io);
++/// One shard's header parse and byte sum, run alongside the other shards' (each is independent).
++const Shard = struct {
++    a: std.mem.Allocator,
++    io: std.Io,
++    dir: []const u8,
++    name: []const u8,
++    world: usize,
++    rank: usize,
++    split: bool,
++    total: u64 = 0,
++    head_exact: ?bool = null,
++    head_alias: ?bool = null,
++    err: ?anyerror = null,
++
++    const head_name = "language_model.mtp.layers.0.mlp.experts.0.gate_proj.weight";
++    const head_alias_name = "mtp.layers.0.mlp.experts.0.gate_proj.weight";
++
++    fn run(self: *Shard) void {
++        self.sum() catch |e| { self.err = e; };
++    }
++
++    fn sum(self: *Shard) !void {
++        const path = try std.fs.path.join(self.a, &.{ self.dir, self.name });
++        defer self.a.free(path);
++        var file = try core.safetensors.File.open(self.a, self.io, path);
++        defer file.close(self.io);
+         var tensors = file.names.iterator();
+         while (tensors.next()) |tensor| {
+-            total = try std.math.add(u64, total, try tensorBytes(tensor.key_ptr.*, tensor.value_ptr.*, world, rank, split));
++            const name = tensor.key_ptr.*;
++            const entry = tensor.value_ptr.*;
++            if (std.mem.eql(u8, name, head_name)) self.head_exact = entry.dtype == .f8_e4m3;
++            if (std.mem.eql(u8, name, head_alias_name)) self.head_alias = entry.dtype == .f8_e4m3;
++            self.total = try std.math.add(u64, self.total, try tensorBytes(name, entry, self.world, self.rank, self.split));
++        }
++    }
++};
++
++pub const Estimate = struct { bytes: u64, head_fp8: bool };
++
++pub fn estimate(a: std.mem.Allocator, io: std.Io, dir: []const u8, world: usize, rank: usize) !Estimate {
++    if ((world != 1 and world != 2) or rank >= world) return error.BadRank;
++    var split = false;
++    var store: ?wt.Store = null;
++    defer if (store) |*s| s.deinit();
++    var names: std.ArrayList([]u8) = .empty;
++    defer {
++        for (names.items) |n| a.free(n);
++        names.deinit(a);
++    }
++    if (world == 2) {
++        // Two ranks decide the dense split from two decoder projections' dtype.
++        store = try wt.Store.open(a, io, dir);
++        split = try dense_split.applies(&store.?, world);
++        const wm = store.?.parsed.value.object.get("weight_map") orelse return error.MissingTensor;
++        var files: std.StringHashMapUnmanaged(void) = .empty;
++        defer files.deinit(a);
++        var wi = wm.object.iterator();
++        while (wi.next()) |item| {
++            if ((try files.getOrPut(a, item.value_ptr.string)).found_existing) continue;
++            try names.append(a, try a.dupe(u8, item.value_ptr.string));
++        }
++    } else {
++        names = try core.checkpoint.indexShardNames(a, io, dir);
++    }
++    const jobs = try a.alloc(Shard, names.items.len);
++    defer a.free(jobs);
++    for (names.items, jobs) |name, *job| job.* = .{ .a = a, .io = io, .dir = dir, .name = name, .world = world, .rank = rank, .split = split };
++    // Headers are independent parses; a pool of threads keeps the largest one's latency instead of their sum.
++    const workers = 16;
++    const nthreads: usize = if (jobs.len > 1) @min(@min(std.Thread.getCpuCount() catch 1, workers), jobs.len) else 1;
++    if (nthreads <= 1) {
++        for (jobs) |*job| job.run();
++    } else {
++        var handles: [workers]?std.Thread = @splat(null);
++        for (1..nthreads) |t| handles[t] = std.Thread.spawn(.{}, Shard.run, .{&jobs[t]}) catch blk: {
++            jobs[t].run();
++            break :blk null;
++        };
++        for (nthreads..jobs.len) |i| jobs[i].run();
++        jobs[0].run();
++        for (handles[1..nthreads]) |h| if (h) |th| th.join();
++    }
++    var total: u64 = 0;
++    var exact: ?bool = null;
++    var alias: ?bool = null;
++    for (jobs) |job| {
++        if (job.err) |e| return e;
++        total = try std.math.add(u64, total, job.total);
++        if (job.head_exact) |v| {
++            exact = v;
++        }
++        if (job.head_alias) |v| {
++            if (alias == null) alias = v;
+         }
+     }
+-    return total;
++    return .{ .bytes = total, .head_fp8 = exact orelse alias orelse false };
+ }
+ 
+ fn tensorBytes(name: []const u8, e: Entry, world: usize, rank: usize, split: bool) !u64 {
+diff --git a/zig/src/platform/sys.zig b/zig/src/platform/sys.zig
+index a7b4447..cfb3183 100644
+--- a/zig/src/platform/sys.zig
++++ b/zig/src/platform/sys.zig
+@@ -13,6 +13,8 @@ pub const env = if (windows) @import("win_c.zig") else struct {
+ };
+ pub const environment = @import("environment.zig");
+ pub const atomic_file = @import("atomic_file.zig");
++/// Windows-only cache hints; the calls are no-ops in other targets.
++pub const memory = @import("win_memory.zig");
+ 
+ /// std.posix, or its sockets, signals and limits over Winsock and console events.
+ pub const posix = if (windows) @import("win_posix.zig") else std.posix;
+diff --git a/zig/src/platform/win_memory.zig b/zig/src/platform/win_memory.zig
+new file mode 100644
+index 0000000..5bf318e
+--- /dev/null
++++ b/zig/src/platform/win_memory.zig
+@@ -0,0 +1,36 @@
++//! Windows memory hints for load-only mappings: a file-backed page may leave the working set and come back on fault.
++const std = @import("std");
++const builtin = @import("builtin");
++const windows = builtin.os.tag == .windows;
++
++const Range = extern struct { base: ?*anyopaque, size: usize };
++extern "kernel32" fn PrefetchVirtualMemory(process: *anyopaque, count: usize, ranges: [*]const Range, flags: u32) callconv(.winapi) i32;
++extern "kernel32" fn VirtualUnlock(address: [*]const u8, size: usize) callconv(.winapi) i32;
++extern "kernel32" fn GetCurrentProcess() callconv(.winapi) *anyopaque;
++
++fn aligned(bytes: []const u8) struct { lo: usize, hi: usize } {
++    const page = std.heap.pageSize();
++    return .{
++        .lo = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr), page),
++        .hi = std.mem.alignForward(usize, @intFromPtr(bytes.ptr) + bytes.len, page),
++    };
++}
++
++/// Ask Windows to read `bytes` into memory ahead of the loader (MADV_WILLNEED's counterpart), 128 KiB a call.
++pub fn prefetch(bytes: []const u8) void {
++    if (!windows or bytes.len == 0) return;
++    const span = aligned(bytes);
++    const step = 128 << 10;
++    var at = span.lo;
++    while (at < span.hi) : (at += step) {
++        const ranges = [_]Range{.{ .base = @ptrFromInt(at), .size = @min(step, span.hi - at) }};
++        _ = PrefetchVirtualMemory(GetCurrentProcess(), 1, &ranges, 0);
++    }
++}
++
++/// Drop this process's working-set pages for `bytes`; the mapping stays valid and the bytes refault if read again.
++pub fn release(bytes: []const u8) void {
++    if (!windows or bytes.len == 0) return;
++    const span = aligned(bytes);
++    _ = VirtualUnlock(@ptrFromInt(span.lo), span.hi - span.lo);
++}
+diff --git a/zig/src/vision/qwen_cuda_dequant.zig b/zig/src/vision/qwen_cuda_dequant.zig
+index 40bebd8..dcf2866 100644
+--- a/zig/src/vision/qwen_cuda_dequant.zig
++++ b/zig/src/vision/qwen_cuda_dequant.zig
+@@ -37,10 +37,15 @@ fn e8m0Values() [256]f32 {
+ 
+ /// bf16 [n, k] of an NVFP4 linear: e2m1 code * e4m3 scale per 16 inputs * `global`, low nibble first, as fp32.
+ pub fn nvfp4(out: []u16, codes: []const u8, scales: []const u8, global: f32, n: usize, k: usize) void {
++    nvfp4Rows(out, codes, scales, global, k, 0, n);
++}
++
++/// `nvfp4` over rows `[r0, r1)` of the same full-row buffers (rows are independent, so workers write disjoint slices).
++pub fn nvfp4Rows(out: []u16, codes: []const u8, scales: []const u8, global: f32, k: usize, r0: usize, r1: usize) void {
+     const grid = [16]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6 };
+     const e4m3 = e4m3Values();
+     const groups = k / 16;
+-    for (0..n) |r| for (0..groups) |g| {
++    for (r0..r1) |r| for (0..groups) |g| {
+         const scale = e4m3[scales[r * groups + g]];
+         const bytes = codes[r * (k / 2) + g * 8 ..][0..8];
+         const dst = out[r * k + g * 16 ..][0..16];
+@@ -53,10 +58,15 @@ pub fn nvfp4(out: []u16, codes: []const u8, scales: []const u8, global: f32, n:
+ 
+ /// bf16 [n, k] of an MXFP8 linear: e4m3 code * 2^(e8m0 - 127) per 32 inputs, as fp32.
+ pub fn mxfp8(out: []u16, codes: []const u8, scales: []const u8, n: usize, k: usize) void {
++    mxfp8Rows(out, codes, scales, k, 0, n);
++}
++
++/// `mxfp8` over rows `[r0, r1)` of the same full-row buffers.
++pub fn mxfp8Rows(out: []u16, codes: []const u8, scales: []const u8, k: usize, r0: usize, r1: usize) void {
+     const e4m3 = e4m3Values();
+     const powers = e8m0Values();
+     const groups = k / 32;
+-    for (0..n) |r| for (0..groups) |g| {
++    for (r0..r1) |r| for (0..groups) |g| {
+         const scale = powers[scales[r * groups + g]];
+         const src = codes[r * k + g * 32 ..][0..32];
+         const dst = out[r * k + g * 32 ..][0..32];
+diff --git a/zig/src/vision/qwen_cuda_weights.zig b/zig/src/vision/qwen_cuda_weights.zig
+index a08ed0a..e631a15 100644
+--- a/zig/src/vision/qwen_cuda_weights.zig
++++ b/zig/src/vision/qwen_cuda_weights.zig
+@@ -69,9 +69,39 @@ const Reader = struct {
+         if (r.ck.has(activation)) _ = try r.ck.get(activation); // W4A4's static activation scale; the tower runs bf16
+         const out = try gpa.alloc(u16, n * k);
+         defer gpa.free(out);
+-        switch (kind) {
+-            .nvfp4 => dequant.nvfp4(out, stored.bytes, scale.bytes, global, n, k),
+-            .mxfp8 => dequant.mxfp8(out, stored.bytes, scale.bytes, n, k),
++        const DequantJob = struct {
++            kind: dequant.Kind,
++            out: []u16,
++            codes: []const u8,
++            scales: []const u8,
++            global: f32,
++            n: usize,
++            k: usize,
++            r0: usize,
++            r1: usize,
++            fn run(j: *@This()) void {
++                switch (j.kind) {
++                    .nvfp4 => dequant.nvfp4Rows(j.out, j.codes, j.scales, j.global, j.k, j.r0, j.r1),
++                    .mxfp8 => dequant.mxfp8Rows(j.out, j.codes, j.scales, j.k, j.r0, j.r1),
++                }
++            }
++        };
++        const worker_cap = 16;
++        const threads = if (out.len >= 1 << 20) @min(@min(std.Thread.getCpuCount() catch 1, worker_cap), @max(1, n / 64)) else 1;
++        if (threads <= 1) {
++            var job: DequantJob = .{ .kind = kind, .out = out, .codes = stored.bytes, .scales = scale.bytes, .global = global, .n = n, .k = k, .r0 = 0, .r1 = n };
++            job.run();
++        } else {
++            var jobs: [worker_cap]DequantJob = undefined;
++            var handles: [worker_cap]?std.Thread = @splat(null);
++            for (0..threads) |t| {
++                jobs[t] = .{ .kind = kind, .out = out, .codes = stored.bytes, .scales = scale.bytes, .global = global, .n = n, .k = k, .r0 = n * t / threads, .r1 = n * (t + 1) / threads };
++                handles[t] = std.Thread.spawn(.{}, DequantJob.run, .{&jobs[t]}) catch blk: {
++                    jobs[t].run();
++                    break :blk null;
++                };
++            }
++            for (handles[0..threads]) |h| if (h) |th| th.join();
+         }
+         return sink.put(std.mem.sliceAsBytes(out));
+     }
+diff --git a/zig/tests/cuda/contract_nvfp4_fact.zig b/zig/tests/cuda/contract_nvfp4_fact.zig
+index 741751d..fb69dbe 100644
+--- a/zig/tests/cuda/contract_nvfp4_fact.zig
++++ b/zig/tests/cuda/contract_nvfp4_fact.zig
+@@ -408,7 +408,7 @@ pub const Experts = struct {
+         } else if (fact and self.kind == .control) {
+             try self.k.runPrompt(self.rig.s, epi, in, self.layer(), self.wide, out, grouped.maxItems(self.pairs(), experts, cuda.experts.promptTile(.nvfp4)), -1);
+         } else if (fact and self.tile != null) {
+-            try self.tile.?.run(self.rig.s, epi, in, self.layer(), self.wide, out, grouped.maxItems(self.pairs(), experts, cuda.experts.promptTile(.nvfp4)), -1);
++            try self.tile.?.run(self.rig.s, epi, in, self.layer(), self.wide, out, grouped.maxItems(self.pairs(), experts, cuda.experts.promptTile(.nvfp4)), -1, .{});
+         } else if (fact) {
+             try self.k.runFact(self.rig.s, epi, in, self.layer(), self.wide, out, grouped.maxItems(self.pairs(), experts, cuda.experts.promptTile(.nvfp4)), -1);
+         } else try self.k.run(self.rig.s, epi, in, self.layer(), self.plan, out, items, -1);
+diff --git a/zig/tests/cuda/contract_nvfp4_tile.zig b/zig/tests/cuda/contract_nvfp4_tile.zig
+index 12d5467..13ea0b7 100644
+--- a/zig/tests/cuda/contract_nvfp4_tile.zig
++++ b/zig/tests/cuda/contract_nvfp4_tile.zig
+@@ -20,7 +20,7 @@ pub const Group = struct {
+         errdefer self.four.unload();
+         self.one = try cuda.experts.Nvfp4Experts.loadWarps(gpu.d, sms, 1);
+         errdefer self.one.unload();
+-        self.tile = try cuda.experts_tile.Tile.load(gpu.d, sms, .both);
++        self.tile = try cuda.experts_tile.Tile.load(gpu.d, sms, .both, .off);
+         errdefer self.tile.unload();
+         self.b32 = try cuda.experts32.Nvfp4b32Experts.load(gpu.d, sms);
+         errdefer self.b32.unload();
+diff --git a/zig/tests/cuda/flashnext_dense_hc_tests.zig b/zig/tests/cuda/flashnext_dense_hc_tests.zig
+index 7afa56c..8a7fed2 100644
+--- a/zig/tests/cuda/flashnext_dense_hc_tests.zig
++++ b/zig/tests/cuda/flashnext_dense_hc_tests.zig
+@@ -32,9 +32,9 @@ pub fn run(gpu: check.Gpu) !void {
+     const gamma = r.f32s(wide, 0.5, 1.5);
+     const dw = r.bfs(ndn * wide, 0.01);
+     const uw = r.bfs(wide * low, 0.03);
+-    var down = try flash.projection.dense(r.a, gpu.d, tensor(dw, ndn, wide));
++    var down = try flash.projection.dense(r.a, gpu.d, tensor(dw, ndn, wide), null);
+     defer down.free();
+-    var up = try flash.projection.dense(r.a, gpu.d, tensor(uw, wide, low));
++    var up = try flash.projection.dense(r.a, gpu.d, tensor(uw, wide, low), null);
+     defer up.free();
+     const dh = try r.dev(std.mem.sliceAsBytes(h));
+     const dg = try r.dev(std.mem.sliceAsBytes(gamma));
+diff --git a/zig/tests/cuda/flashnext_mtp_parity_tests.zig b/zig/tests/cuda/flashnext_mtp_parity_tests.zig
+index 7566754..853df28 100644
+--- a/zig/tests/cuda/flashnext_mtp_parity_tests.zig
++++ b/zig/tests/cuda/flashnext_mtp_parity_tests.zig
+@@ -65,7 +65,7 @@ pub fn run(gpu: check.Gpu, dir: []const u8, ids_path: []const u8) !void {
+     const tri: flash.Tri = .{ .s = stream, .own = &glue };
+     const e = try prompt.Engine.init(gpu.gpa, gpu.io, @constCast(gpu.d), &stream, dir);
+     defer e.deinit();
+-    const h = try mtp.Head.init(gpu.gpa, gpu.io, @constCast(gpu.d), &stream, dir);
++    const h = try mtp.Head.init(gpu.gpa, gpu.io, @constCast(gpu.d), &stream, dir, null);
+     defer h.deinit();
+     const ops: mtp.Ops(flash.Tri) = .{ .e = e, .tri = tri, .h = h };
+     const ids = try gpu.gpa.alloc(u32, @min(base.items.len, 64));
+diff --git a/zig/tests/cuda/flashnext_shared_tests.zig b/zig/tests/cuda/flashnext_shared_tests.zig
+index 1077d0e..1757b20 100644
+--- a/zig/tests/cuda/flashnext_shared_tests.zig
++++ b/zig/tests/cuda/flashnext_shared_tests.zig
+@@ -30,7 +30,7 @@ const Weight = struct {
+     }
+ 
+     fn upload(self: Weight, a: std.mem.Allocator, driver: *const cuda.Driver) !flash.projection.Projection {
+-        return flash.projection.mxfp8(a, driver, tensor(.f8_e4m3, self.codes, self.n, self.k), tensor(.u8, self.scales, self.n, self.k / 32));
++        return flash.projection.mxfp8(a, driver, tensor(.f8_e4m3, self.codes, self.n, self.k), tensor(.u8, self.scales, self.n, self.k / 32), null);
+     }
+ };
+ 
+diff --git a/zig/tests/cuda/flashnext_tp_heads_tests.zig b/zig/tests/cuda/flashnext_tp_heads_tests.zig
+index e201ae5..602be2b 100644
+--- a/zig/tests/cuda/flashnext_tp_heads_tests.zig
++++ b/zig/tests/cuda/flashnext_tp_heads_tests.zig
+@@ -90,7 +90,7 @@ fn projection(c: *Ctx, comptime what: []const u8, prefix: []const u8, parts: []c
+         try check.expect(w.sk == whole.sk and w.n == s.n, what ++ ": the cut keeps the whole shape's {d} K slices", .{whole.sk});
+         // the witness: the same rows packed without the pin, so its K slices follow its own shape
+         const bytes = try cuts.stitchCut(r.a, c.store, prefix, parts, &s.ranges, s.n, D);
+-        l.* = try c.keep(try flash.projection.dense(r.gpu.gpa, r.gpu.d, .{ .dtype = .bf16, .rank = 2, .shape = .{ s.n, D, 1, 1, 1 }, .bytes = bytes }));
++        l.* = try c.keep(try flash.projection.dense(r.gpu.gpa, r.gpu.d, .{ .dtype = .bf16, .rank = 2, .shape = .{ s.n, D, 1, 1, 1 }, .bytes = bytes }, null));
+         try check.expect(cuda.qmmf.planFor(most, l.*, false).sk != cuda.qmmf.planFor(most, w.*, false).sk, what ++ ": the unpinned cut slices K its own way", .{});
+     }
+     var rows: []const u16 = &.{};
+diff --git a/zig/tests/cuda/nvfp4_fact_tests.zig b/zig/tests/cuda/nvfp4_fact_tests.zig
+index d120eac..3336dce 100644
+--- a/zig/tests/cuda/nvfp4_fact_tests.zig
++++ b/zig/tests/cuda/nvfp4_fact_tests.zig
+@@ -102,7 +102,7 @@ pub fn run(gpu: check.Gpu) !void {
+     const router = try cuda.grouped.Router.resolve(mod);
+     var kernels = try fx.load(gpu.d, @intCast(try gpu.ctx.attribute(.multiprocessor_count)));
+     defer kernels.unload();
+-    var tile_k = try cuda.experts_tile.Tile.load(gpu.d, @intCast(try gpu.ctx.attribute(.multiprocessor_count)), .both);
++    var tile_k = try cuda.experts_tile.Tile.load(gpu.d, @intCast(try gpu.ctx.attribute(.multiprocessor_count)), .both, .off);
+     defer tile_k.unload();
+     const act = [3]u64{ try r.out(pairs_most * width * 2), try r.out(pairs_most * width * 2), try r.out(pairs_most * width * 2) };
+     const out = [3]u64{ try r.out(pairs_most * d * 4), try r.out(pairs_most * d * 4), try r.out(pairs_most * d * 4) };
+@@ -116,8 +116,8 @@ pub fn run(gpu: check.Gpu) !void {
+             const items = cuda.grouped.maxItems(pairs, experts + 1, t);
+             try router.route(r.s, dp, pairs, experts + 1, t, plan);
+             if (form == 2) {
+-                try tile_k.run(r.s, .up, .{ .x = dx, .stride = d, .slots = slots }, owned.view(), plan, act[form], items, experts);
+-                try tile_k.run(r.s, .down_f32, .{ .x = act[form], .stride = width }, owned.view(), plan, out[form], items, experts);
++                try tile_k.run(r.s, .up, .{ .x = dx, .stride = d, .slots = slots }, owned.view(), plan, act[form], items, experts, .{});
++                try tile_k.run(r.s, .down_f32, .{ .x = act[form], .stride = width }, owned.view(), plan, out[form], items, experts, .{});
+             } else {
+                 const f = if (form == 0) &fx.run else &fx.runFact;
+                 try f(&kernels, r.s, .up, .{ .x = dx, .stride = d, .slots = slots }, owned.view(), plan, act[form], items, experts);
