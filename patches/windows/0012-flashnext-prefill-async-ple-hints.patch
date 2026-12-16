@@ -1,0 +1,78 @@
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index d3fb067..dd6cbf1 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -351,7 +351,8 @@ pub fn Namespace(comptime Tri: type) type {
+                 defer snaps.dropPrepared(self, l);
+                 const cut = snaps.cut(self, s, l, ids, at, @min(ids.len, at + rows), &marks);
+                 const last = cut.stop == ids.len;
+-                self.engine.ngram.warmAhead(ids, cut.stop, @min(ids.len, cut.stop + rows));
++                var ahead = self.engine.ngram.warmAsync(ids, cut.stop, @min(ids.len, cut.stop + rows));
++                defer ahead.join();
+                 if (l.draft) |*d| {
+                     try self.ops().prefillChunk(&l.seq, d, ids, at, cut.stop, marks);
+                 } else if (self.ranks) |r| {
+diff --git a/zig/src/families/flashnext/cuda_ple.zig b/zig/src/families/flashnext/cuda_ple.zig
+index b1a8921..d52bf00 100644
+--- a/zig/src/families/flashnext/cuda_ple.zig
++++ b/zig/src/families/flashnext/cuda_ple.zig
+@@ -507,6 +507,7 @@ pub const Ngram = struct {
+     };
+ 
+     pub const warmAhead = @import("cuda_ple_ahead.zig").warm;
++    pub const warmAsync = @import("cuda_ple_ahead.zig").warmAsync;
+ 
+     /// `embedding` for each token after `history` (moved past the chunk) into out and xs, read by up to 128 threads.
+     pub fn rows(g: *const Ngram, history: []i64, tokens: []const u32, out: []u16, xs: []f32) !void {
+diff --git a/zig/src/families/flashnext/cuda_ple_ahead.zig b/zig/src/families/flashnext/cuda_ple_ahead.zig
+index b2a49be..c588926 100644
+--- a/zig/src/families/flashnext/cuda_ple_ahead.zig
++++ b/zig/src/families/flashnext/cuda_ple_ahead.zig
+@@ -1,4 +1,5 @@
+-//! Future token hashes issue bounded file hints synchronously; no detached worker borrows a prompt or shard.
++//! Future token hashes issue bounded file hints. `warmAsync` runs them on a helper thread that the caller joins before the pass returns,
++//! so no worker outlives the prompt or shard it borrows (TF_FLASHNEXT_WARM_ASYNC=0: the old synchronous call).
+ const std = @import("std");
+ const ple = @import("cuda_ple.zig");
+ pub fn enabled(value: ?[]const u8) bool {
+@@ -22,6 +23,30 @@ pub fn warm(g: anytype, tokens: []const u32, from: usize, to: usize) void {
+     }
+ }
+ 
++/// A helper thread's hints for `warm`'s rows; `join` before the prompt or the table can go away.
++pub const Ahead = struct {
++    thread: ?std.Thread = null,
++    pub fn join(a: *Ahead) void {
++        if (a.thread) |t| t.join();
++        a.thread = null;
++    }
++};
++
++/// Whether warmAsync threads the hints: TF_FLASHNEXT_WARM_ASYNC, default on, "0" off.
++pub fn asyncOn(value: ?[]const u8) bool {
++    return if (value) |v| !std.mem.eql(u8, v, "0") else true;
++}
++
++pub fn warmAsync(g: anytype, tokens: []const u32, from: usize, to: usize) Ahead {
++    if (!g.warm_ahead or from >= to) return .{};
++    const on = asyncOn(if (std.c.getenv("TF_FLASHNEXT_WARM_ASYNC")) |v| std.mem.span(v) else null);
++    if (on) {
++        if (std.Thread.spawn(.{}, warm, .{ g, tokens, from, to })) |t| return .{ .thread = t } else |_| {}
++    }
++    warm(g, tokens, from, to);
++    return .{};
++}
++
+ test "PLE read-ahead: future hashes equal a full token history and flags leave no borrowed work" {
+     const Recorder = struct {
+         var ids: [128]i64 = undefined;
+@@ -82,3 +107,9 @@ test "PLE table warm-up: no read-ahead thread unless TF_FLASHNEXT_TABLE_WARM=1"
+     g.warm();
+     try std.testing.expect(g.warmer == null);
+ }
++
++test "PLE read-ahead thread: on unless TF_FLASHNEXT_WARM_ASYNC=0" {
++    try std.testing.expect(asyncOn(null));
++    try std.testing.expect(asyncOn("1"));
++    try std.testing.expect(!asyncOn("0"));
++}
